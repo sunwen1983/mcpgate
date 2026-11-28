@@ -1,6 +1,6 @@
 # mcpgate
 
-[![CI](https://github.com/sunwen1983/mcpgate/actions/workflows/ci.yml/badge.svg)](https://github.com/sunwen1983/mcpgate/actions/workflows/ci.yml)
+[![CI](https://github.com/sunwen1983/mcpgate/actions/workflows/ci.yml/badge.svg)](https://github.com/sunwen1983/mcpgate/actions/workflows/ci.yml) [![Stars](https://img.shields.io/github/stars/sunwen1983/mcpgate?style=flat-square)](https://github.com/sunwen1983/mcpgate/stargazers) [![Last commit](https://img.shields.io/github/last-commit/sunwen1983/mcpgate?style=flat-square)](https://github.com/sunwen1983/mcpgate/commits/main) [![License](https://img.shields.io/github/license/sunwen1983/mcpgate?style=flat-square)](LICENSE) [![Go version](https://img.shields.io/github/go-mod/go-version/sunwen1983/mcpgate?style=flat-square)](go.mod)
 
 **MCP servers exist everywhere. The production layer doesn't.**
 
@@ -14,6 +14,8 @@ mcpgate is the production layer: a gateway that sits in front of your MCP
 servers and adds auth, per-key rate limits, response caching, circuit
 breakers, structured logs, and Prometheus metrics — without touching the
 servers themselves.
+
+> **Fast:** ~80µs overhead per `tools/call` in-process; ~4,000 QPS live against a mock backend at 10-way concurrency with zero errors. Method, environment, and full numbers in [BENCHMARKS.md](BENCHMARKS.md).
 
 ```
                     ┌─────────────────────────────────────────────┐
@@ -34,7 +36,35 @@ servers themselves.
                                    MCP server        MCP server
 ```
 
+## Try it in 30 seconds
+
+![mcpgate demo: a 401 without an API key, cache MISS then HIT, a tools/call, rate-limit 429s, and /healthz plus /metrics](docs/demo.gif)
+
+```bash
+git clone https://github.com/sunwen1983/mcpgate && cd mcpgate
+bash demo/demo.sh
+```
+
+The demo builds the gateway and an echo backend (needs Go 1.27+), then walks through five acts: a 401 without an API key, cache MISS then HIT, a `tools/call`, rate-limit 429s, and `/healthz` + `/metrics`. No config editing, no external services.
+
 ## Quickstart
+
+### Install
+
+```bash
+# Go 1.27+ — installs the latest release binary
+go install github.com/sunwen1983/mcpgate/cmd/mcpgate@latest
+
+# Or Docker — the image ships the gateway plus the echo demo backend,
+# so it serves on :8080 with no config file of your own (demo key
+# "demo-key-123" — rotate it for real use, as with the example config)
+docker run --rm -p 8080:8080 ghcr.io/sunwen1983/mcpgate:main
+```
+
+For your own backends, mount a config file: `-v $PWD/config.yaml:/app/config.yaml`
+(and point it at your backends instead of the demo echo backend). Release
+binaries for Linux, macOS, and Windows are attached to every
+[release](https://github.com/sunwen1983/mcpgate/releases).
 
 ```bash
 # Build
@@ -182,132 +212,32 @@ without attempting the forward.
 
 ## Configuration
 
+mcpgate is configured with one YAML file. Minimal example:
+
 ```yaml
 listen: ":8080"
 
 api_keys:
   - key: "demo-key-123"      # X-API-Key or Bearer token
-    name: "demo"              # appears in logs/metrics, never the key itself
-    # scopes: ["tools:read"]  # scopes this key holds (see "Per-tool authorization")
-    rate_limit:               # optional per-key override
-      requests_per_second: 5
-      burst: 10
-
+    name: "demo"
 default_rate_limit:
   requests_per_second: 10
   burst: 20
 
-# Optional: share rate-limit budgets and the response cache across
-# replicas via Redis (see "Distributed rate limiting / shared cache
-# (Redis)"). Without it, each replica enforces its own per-key budget
-# and keeps its own cache.
-# redis:
-#   addr: "localhost:6379"
-#   # password: "..."   # AUTH password; never logged
-#   # db: 0             # logical database
-#   # key_prefix: "mcpgate:"  # namespace for mcpgate's keys
-
-# Optional: gate individual tools behind scopes (see "Per-tool authorization").
-# tool_scopes:
-#   drop_table: ["tools:admin"]   # any one listed scope grants the tool
-#   truncate: ["tools:admin", "tools:write"]
-
-# Optional: accept OIDC JWT bearer tokens as well as API keys.
-# oidc:
-#   issuer: "https://accounts.example.com"  # discovery via /.well-known/openid-configuration
-#   audience: "mcpgate"                      # required aud claim
-#   # jwks_url: "https://accounts.example.com/jwks"  # override discovery
-#   # clock_skew: 60s                        # exp/nbf tolerance (default 60s)
-
-# Optional: accept opaque OAuth2 bearer tokens via RFC 7662 introspection.
-# oauth:
-#   introspection_url: "https://auth.example.com/oauth/introspect"
-#   client_id: "gateway"                     # gateway credential at the endpoint
-#   client_secret: "s3cret"                  # never logged; rotate before real use
-#   # cache_ttl: 60s                         # successful-introspection cache (default 60s, never past exp)
-
 backends:
   - name: "echo"
-    transport: "stdio"        # or "http"
-    command: ["./echo-backend"]  # stdio: executable + args
-    env: {}                   # stdio: extra env vars for the child
-    # url: "http://localhost:9000/mcp"  # http: Streamable HTTP endpoint
-    # endpoints:                        # http: pool of endpoints instead of one url
-    #   - "http://localhost:9000/mcp"   #   (mutually exclusive with url; see "Load balancing")
-    #   - "http://localhost:9001/mcp"
-    # strategy: "round_robin"           # load-balancing strategy: round_robin (default),
-    #                                     # weighted_round_robin, or least_connections
-    # weights: [2, 1]                    # weighted_round_robin only: per-endpoint share,
-    #                                     # in endpoints order; each >= 1, default 1
-    # auth: {type: "bearer", token: "..."}  # http: gateway -> backend auth
-    # headers:                            # http: static headers injected into
-    #   X-Gateway: "mcpgate"              #   every request to this backend
-    timeout: 10s              # per-request backend timeout (default 10s)
-    tool_filter:              # which tools clients may see and call
-      # allow: ["echo", "add"]  # non-empty = only these tools are exposed
-      deny: ["drop_table"]     # hidden from tools/list, rejected on tools/call
-    schema_rewrites:          # reshape tool schemas for clients (see "Schema rewriting")
-      - tool: "add"
-        rename_arguments: {a: "first", b: "second"}  # client names; translated back on tools/call
-        hide_arguments: ["debug"]                    # removed from the schema, stripped from calls
-    response_rewrites:        # reshape tool results for clients (see "Response rewriting")
-      - tool: "add"
-        rename_fields: {user_id: "userId"}  # client names, at any depth in the payload
-        hide_fields: ["internal_id"]       # removed from the result at any depth
-    cache:
-      tools_list_ttl: 60s
-      tools_call_ttl: 30s     # 0 disables tools/call caching
-      cacheable_tools: ["echo", "add"]
-    breaker:
-      failure_threshold: 5    # consecutive failures to trip open (0 = never)
-      cooldown: 30s           # open duration before a probe is allowed
-    health_check:             # active probing (see "Backend health checks")
-      interval: 30s           # 0 disables (the default)
-      # timeout: 5s           # per-probe timeout (default 5s)
-      # failure_threshold: 3  # consecutive failed probes to mark unhealthy (default 3)
+    transport: "stdio"
+    command: ["./echo-backend"]
 ```
 
-| Field | Required | Notes |
-|---|---|---|
-| `listen` | yes | Address the gateway binds, e.g. `:8080` |
-| `api_keys` | yes | At least one; keys must be unique |
-| `api_keys[].scopes` | no | Scopes this key holds for per-tool authorization |
-| `default_rate_limit` | yes | Applies to keys without an override |
-| `redis.addr` | no | Redis address (`host:port`); enables distributed rate limiting |
-| `redis.password` | no | Redis AUTH password; never logged |
-| `redis.db` | no | Redis logical database (default `0`) |
-| `redis.key_prefix` | no | Namespace for mcpgate's keys (default `mcpgate:`) |
-| `tool_scopes` | no | Tool name → scopes; holding any listed scope grants the tool |
-| `oidc.issuer` | with `oidc` | OIDC issuer URL; JWKS discovered via `/.well-known/openid-configuration` |
-| `oidc.audience` | with `oidc` | Required `aud` claim value |
-| `oidc.jwks_url` | no | Overrides the discovered JWKS endpoint |
-| `oidc.clock_skew` | no | `exp`/`nbf` tolerance; default `60s` |
-| `oauth.introspection_url` | with `oauth` | RFC 7662 introspection endpoint |
-| `oauth.client_id` | with `oauth` | Gateway credential at the introspection endpoint (HTTP Basic) |
-| `oauth.client_secret` | with `oauth` | Gateway credential at the introspection endpoint; never logged |
-| `oauth.cache_ttl` | no | Successful-introspection cache; default `60s`, never past the token's `exp` |
-| `backends` | yes | At least one; names must be unique |
-| `backends[].transport` | yes | `stdio` or `http` |
-| `backends[].command` | stdio | Executable + args for the child process |
-| `backends[].url` | http | Absolute `http(s)` URL of the Streamable HTTP endpoint |
-| `backends[].endpoints` | no | http only: pool of endpoint URLs instead of `url` (mutually exclusive; see "Load balancing") |
-| `backends[].strategy` | no | Load-balancing strategy across `endpoints`: `round_robin` (default), `weighted_round_robin`, or `least_connections` (see "Load balancing") |
-| `backends[].weights` | no | `weighted_round_robin` only: per-endpoint share, in `endpoints` order; each ≥ 1, default 1 |
-| `backends[].auth` | no | `bearer` (token) or `basic` (username/password) |
-| `backends[].headers` | no | http only: static headers injected into every backend request; backend auth wins on name clashes |
-| `backends[].tool_filter.allow` | no | Non-empty: only these tools are exposed |
-| `backends[].tool_filter.deny` | no | Hidden from `tools/list`, rejected on `tools/call` (deny wins) |
-| `backends[].schema_rewrites` | no | Per-tool argument renames and hidden arguments (see "Schema rewriting") |
-| `backends[].response_rewrites` | no | Per-tool result field renames and hidden fields (see "Response rewriting") |
-| `backends[].timeout` | no | Default `10s` |
-| `backends[].cache.tools_list_ttl` | no | `0` disables |
-| `backends[].cache.tools_call_ttl` | no | `0` disables; only listed tools cached |
-| `backends[].breaker.failure_threshold` | no | `0` disables tripping |
-| `backends[].breaker.cooldown` | no | Time before a probe is allowed |
-| `backends[].health_check.interval` | no | Probe interval; `0` disables health checks |
-| `backends[].health_check.timeout` | no | Per-probe timeout; default `5s` |
-| `backends[].health_check.failure_threshold` | no | Consecutive failed probes to mark unhealthy; default `3` |
-
+The full reference — every field, with the annotated example config — lives in
+[docs/configuration.md](docs/configuration.md). The feature guides below explain
+what each part does: [Per-tool authorization](#per-tool-authorization-scopes),
+[Schema rewriting](#schema-rewriting), [Response rewriting](#response-rewriting),
+[Backend health checks](#backend-health-checks),
+[Load balancing](#load-balancing),
+[Distributed rate limiting / shared cache (Redis)](#distributed-rate-limiting--shared-cache-redis),
+[TLS termination](#tls-termination).
 ### Per-tool authorization (scopes)
 
 `tool_scopes` gates individual tools behind OAuth-style scopes. A tool
@@ -612,88 +542,22 @@ go test ./...       # unit tests: rate limiter, cache, breaker, config,
 
 CI (GitHub Actions) runs format, build, vet, and test on every push/PR.
 
-## Roadmap — what's NOT in v0.1
+## Roadmap — what's next
 
-Honest gaps, in rough priority order:
+Everything in the sections above is shipped. What's still planned, in rough priority order:
 
-- **SSE streaming (live relay)**: supported — a client that sends
-  `Accept: text/event-stream` gets the backend's SSE events relayed
-  live (progress notifications arrive before the response, instead of
-  being swallowed), and notifications that arrive after the matching
-  JSON-RPC response are relayed too, until the backend closes the
-  stream, the client disconnects, or the request timeout fires; a
-  late failure after the response ends the stream quietly, with no
-  error event. Streaming responses are never cached; stdio backends
-  answer with a single SSE event.
-- **OAuth / OIDC**: OIDC JWT bearer-token client auth is supported
-  (RS/ES/PS signature validation against the issuer's JWKS via discovery,
-  strict `iss`/`aud`/`exp` checks; JWKS refreshes periodically and on key
-  rotation). OAuth2 token introspection (RFC 7662) is supported too:
-  opaque Bearer tokens are checked with the authorization server
-  (HTTP Basic client auth, `active`/`sub`/`exp` enforced, successful
-  results cached no longer than the token's remaining lifetime).
-  Scopes and per-tool authorization are supported too: `tool_scopes`
-  gates individual tools behind scopes drawn from an API key's
-  configured scopes, a JWT's `scope`/`scp` claim, or an introspected
-  token's `scope` claim (see "Per-tool authorization").
-- **Request/response transformation**: per-backend `tool_filter`
-  (allow/deny lists: hidden from `tools/list`, rejected on `tools/call`),
-  static `headers` injection for HTTP backends, and per-tool schema
-  rewriting are supported: `schema_rewrites` renames arguments as
-  clients see them (translated back on `tools/call`) and hides
-  arguments clients should never set (see "Schema rewriting").
-  Response payloads are rewritten too: `response_rewrites` renames
-  fields and hides fields in `tools/call` results, in
-  `structuredContent` and in JSON text content, at any depth (see
-  "Response rewriting").
-- **Backend health checks / load balancing**: active health checks are
-  supported — a configured `health_check` probes each backend with
-  `tools/list`, marks it unhealthy after consecutive failed probes, and
-  the gateway fails fast (503) until a probe succeeds again; `GET
-  /readyz` and the `mcpgate_backend_health` gauge report the state (see
-  "Backend health checks"). Load balancing is supported too: an http
-  backend configured with `endpoints` instead of a single `url` spreads
-  requests round-robin across them, takes endpoints out of rotation
-  after consecutive transport failures, and brings them back after a
-  cooldown (see "Load balancing"). Weighted round-robin and
-  least-connections strategies are supported too (`strategy` +
-  `weights`). Endpoint rotation state is visible without Prometheus:
-  `GET /readyz` reports each endpoint as `up` or `down` under
-  `endpoints`, so the breaker is no longer the only failure signal
-  that /readyz shows when health checks are disabled.
-- **Distributed rate limiting / shared cache**: rate limiting is
-  distributed — a configured `redis:` shares one token budget per API
-  key across replicas (see "Distributed rate limiting / shared cache
-  (Redis)").
-  Response caching is shared the same way: with `redis:` configured,
-  cached responses live in Redis and are visible to every replica,
-  and `POST /admin/cache/invalidate` clears the shared entries;
-  without Redis, caching stays in-process.
-- **TLS termination**: supported — a `tls:` block (certificate chain +
-  private key, minimum TLS 1.2 or 1.3) makes the gateway serve HTTPS
-  directly; without it, plain HTTP behind a reverse proxy (see "TLS
-  termination").
-- **Admin API**: `POST /admin/cache/invalidate[/{backend}]` clears backend
-  response caches at runtime (API-key authenticated); `POST /admin/reload`
-  re-reads the config file and applies the reloadable parts live
-  (API keys, tool scopes, rate limits, per-backend tool filters, schema
-  rewrites, response rewrites, cache, breaker, and health-check settings), reporting the
-  rest as requiring a restart; `GET /admin/status` reports uptime,
-  last-loaded time, API key names, and per-backend breaker/health state.
-  Sending the process `SIGHUP` triggers the same reload as
-  `POST /admin/reload`, for operators without an API key.
-  A backend's connection identity (URL, auth, command, endpoints,
-  strategy, weights, headers, timeout, transport, env) reloads live
-  too: the replacement client is built first, so a build failure
-  rejects the whole reload; the new connection starts with a fresh
-  breaker and an empty cache, and a request already in flight on the
-  old connection may fail — the same as a restart would do to it,
-  but scoped to that one backend. Backends can be added or removed
-  live as well: a new backend is built and starts serving (with its
-  health checker running when configured), and a removed backend is
-  stopped and closed — a request already in flight on it may fail
-  the same way. Only the listen address, TLS, Redis, and OIDC/OAuth
-  endpoints still need a restart.
+- **Web console**: a browser UI for the gateway — backends, breaker and health state, per-key traffic, cache controls — so operators can see and steer mcpgate without curl and Prometheus. (Next up after v0.3.)
+- **Your idea**: if the gateway is missing something for your setup, [open an issue](https://github.com/sunwen1983/mcpgate/issues) — that list drives the roadmap.
+
+### Shipped
+
+- **SSE streaming (live relay)**: a client that sends `Accept: text/event-stream` gets the backend's SSE events relayed live, including notifications that arrive after the matching JSON-RPC response. (See "How it works".)
+- **OAuth / OIDC**: OIDC JWT bearer-token client auth (JWKS discovery, strict `iss`/`aud`/`exp`) and OAuth2 token introspection (RFC 7662), plus per-tool authorization via scopes. (See "Per-tool authorization".)
+- **Request/response transformation**: per-backend `tool_filter`, static header injection, per-tool schema rewriting, and response payload rewriting. (See "Schema rewriting" and "Response rewriting".)
+- **Backend health checks / load balancing**: active health checks with fast-fail 503s, and endpoint pools with round-robin, weighted round-robin, and least-connections strategies. (See "Backend health checks" and "Load balancing".)
+- **Distributed rate limiting / shared cache**: a `redis:` block shares one token budget per key and the response cache across replicas. (See "Distributed rate limiting / shared cache (Redis)".)
+- **TLS termination**: a `tls:` block serves HTTPS directly. (See "TLS termination".)
+- **Admin API**: `POST /admin/cache/invalidate[/{backend}]`, `POST /admin/reload` (live config reload, or `SIGHUP`), and `GET /admin/status`. (See "How it works".)
 
 ## Benchmarks
 

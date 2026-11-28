@@ -1,0 +1,46 @@
+# GoReleaser config — release binaries for Linux, macOS, and Windows.
+# Runs on version tags (v*.*.*) via .github/workflows/release.yml.
+# No release or tag is created by this config alone.
+version: 2
+
+project_name: mcpgate
+
+before:
+  hooks:
+    - go mod download
+
+builds:
+  - id: mcpgate
+    main: ./cmd/mcpgate
+    binary: mcpgate
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+
+archives:
+  - id: mcpgate
+    ids:
+      - mcpgate
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: "{{ .ProjectName }}_{{ .Version }}_checksums.txt"
+  algorithm: sha256
+
+# Default changelog (git log). The release notes are edited by hand
+# before the v0.3.0 relaunch.
+release:
+  draft: false
+  prerelease: auto
