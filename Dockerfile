@@ -18,6 +18,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/mcpgate ./cmd/mcpg
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates
 WORKDIR /app
+LABEL io.modelcontextprotocol.server.name="io.github.sunwen1983/mcpgate"
 COPY --from=build /out/mcpgate /out/echo-backend /app/
 COPY examples/config.yaml /app/config.yaml
 EXPOSE 8080
