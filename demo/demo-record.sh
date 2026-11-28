@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Recording variant of demo.sh: identical acts, with a 1-second pause before each act
+# Recording variant of demo.sh: identical acts, with a 4-second pause before each act
 # so viewers can read the on-screen titles. Original demo.sh is untouched.
 # demo.sh — end-to-end demo of mcpgate against the echo backend.
 #
@@ -43,14 +43,14 @@ for _ in $(seq 1 30); do
 done
 
 echo
-sleep 1  # recording pause: let viewers read the act title
+sleep 4  # recording pause: let viewers read the act title
 echo "== 1. no API key -> 401 =="
 curl -s -X POST "$BASE/mcp/echo" \
   -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 echo
 
-sleep 1  # recording pause: let viewers read the act title
+sleep 4  # recording pause: let viewers read the act title
 echo "== 2. tools/list, first call -> X-Cache: MISS =="
 curl -s -D - -X POST "$BASE/mcp/echo" \
   -H 'Content-Type: application/json' -H "X-API-Key: $API_KEY" \
@@ -63,14 +63,14 @@ curl -s -D - -X POST "$BASE/mcp/echo" \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | grep -i '^X-Cache'
 echo
 
-sleep 1  # recording pause: let viewers read the act title
+sleep 4  # recording pause: let viewers read the act title
 echo "== 3. tools/call add(2, 3) =="
 curl -s -X POST "$BASE/mcp/echo" \
   -H 'Content-Type: application/json' -H "X-API-Key: $API_KEY" \
   -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"add","arguments":{"a":2,"b":3}}}'
 echo
 
-sleep 1  # recording pause: let viewers read the act title
+sleep 4  # recording pause: let viewers read the act title
 echo "== 4. rate limit: 12 rapid requests (demo key: 5 req/s, burst 10) =="
 for _ in $(seq 1 12); do
   code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/mcp/echo" \
@@ -81,7 +81,7 @@ done
 echo "(expect 200s, then 429s once the bucket drains)"
 echo
 
-sleep 1  # recording pause: let viewers read the act title
+sleep 4  # recording pause: let viewers read the act title
 echo "== 5. /healthz + /metrics excerpt =="
 curl -s "$BASE/healthz"
 curl -s "$BASE/metrics" | grep '^mcpgate_' | head -8

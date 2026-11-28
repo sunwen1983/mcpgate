@@ -15,3 +15,6 @@
 
 # Demo artifacts
 /tmp/
+
+# GoReleaser output
+/dist/
