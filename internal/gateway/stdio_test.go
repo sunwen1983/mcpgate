@@ -4,6 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -51,6 +55,112 @@ func toolsListFake(tools ...string) *fakeBackend {
 		return &backend.Response{JSONRPC: "2.0", ID: req.ID,
 			Result: map[string]any{"ok": true}}
 	}}
+}
+
+// buildEchoBackend compiles examples/echo-backend into a temp binary,
+// so stdio tests can drive the gateway against a real backend process
+// instead of a mock (mocks echo "id":null for a missing id and hide
+// id-handling bugs in the real backend path).
+func buildEchoBackend(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "echo-backend")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	srcDir := filepath.Join(filepath.Dir(thisFile), "..", "..", "examples", "echo-backend")
+	cmd := exec.Command("go", "build", "-o", bin, ".")
+	cmd.Dir = srcDir
+	cmd.Env = append(os.Environ(), "GOFLAGS=-mod=mod")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build echo-backend: %v\n%s", err, out)
+	}
+	return bin
+}
+
+// realStdioConfig builds a config with one real stdio backend (the
+// echo-backend binary). No cache TTLs: every tools/list round must
+// reach the backend, so a caching layer cannot mask a broken list.
+func realStdioConfig(bin string) *config.Config {
+	return &config.Config{
+		Listen:           ":0",
+		DefaultRateLimit: config.RateLimit{Rate: 100, Burst: 100},
+		Backends: []config.Backend{{
+			Name:      "echo",
+			Transport: "stdio",
+			Command:   []string{bin},
+			Timeout:   config.Duration(5 * time.Second),
+			Breaker:   config.BreakerConfig{FailureThreshold: 5, Cooldown: config.Duration(time.Minute)},
+		}},
+	}
+}
+
+// realStdioGateway builds a Gateway whose backends are real processes
+// spawned from the config, mirroring the production stdio binary.
+func realStdioGateway(t *testing.T, cfg *config.Config) *gateway.Gateway {
+	t.Helper()
+	return gateway.NewTestGateway(t, cfg,
+		func(c config.Backend) (backend.Backend, error) { return backend.New(c) })
+}
+
+// The gateway's internal tools/list requests (the aggregate list and
+// the routing-index build) must carry a JSON-RPC id: without one the
+// request is a notification, a compliant backend never answers it, and
+// the echo backend answers without an id, which the stdio backend
+// rejects ("response has no id") — so tools/list fails with "all
+// backends unavailable" and every tools/call then reports "unknown
+// tool". Regression test for v0.3.0, driven against the real backend.
+func TestStdioToolsListWithRealBackend(t *testing.T) {
+	g := realStdioGateway(t, realStdioConfig(buildEchoBackend(t)))
+
+	input := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}` + "\n" +
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n" +
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}` + "\n" +
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}}` + "\n"
+	resps := runStdio(t, g, input)
+	if len(resps) != 3 {
+		t.Fatalf("want 3 responses, got %+v", resps)
+	}
+	if resps[1].Error != nil {
+		t.Fatalf("tools/list errored: %v", resps[1].Error)
+	}
+	tools, ok := resps[1].Result["tools"].([]any)
+	if !ok || len(tools) != 2 {
+		t.Fatalf("tools = %v, want echo and add", resps[1].Result["tools"])
+	}
+	if resps[2].Error != nil {
+		t.Fatalf("tools/call errored: %v", resps[2].Error)
+	}
+	content, _ := resps[2].Result["content"].([]any)
+	if len(content) != 1 || content[0].(map[string]any)["text"] != "hi" {
+		t.Errorf("tools/call content = %v, want text hi", resps[2].Result["content"])
+	}
+}
+
+// tools/call before any tools/list builds the routing index from an
+// internal tools/list round; that round must carry an id too, or the
+// index build fails and the call reports "unknown tool".
+func TestStdioToolsCallWithoutListWithRealBackend(t *testing.T) {
+	g := realStdioGateway(t, realStdioConfig(buildEchoBackend(t)))
+
+	input := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}` + "\n" +
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n" +
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}}` + "\n"
+	resps := runStdio(t, g, input)
+	if len(resps) != 2 {
+		t.Fatalf("want 2 responses, got %+v", resps)
+	}
+	if resps[1].Error != nil {
+		t.Fatalf("tools/call errored: %v", resps[1].Error)
+	}
+	content, _ := resps[1].Result["content"].([]any)
+	if len(content) != 1 || content[0].(map[string]any)["text"] != "hi" {
+		t.Errorf("tools/call content = %v, want text hi", resps[1].Result["content"])
+	}
 }
 
 // runStdio feeds lines to ServeStdio and parses every output line as a

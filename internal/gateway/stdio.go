@@ -190,6 +190,15 @@ func (s *stdioSession) aggregateTools(ctx context.Context, log *slog.Logger, req
 	return merged, nil
 }
 
+// internalListRequest builds the gateway's own tools/list request to a
+// backend. It must carry a JSON-RPC id: without one the request is a
+// notification, a compliant backend never answers it, and a backend
+// that answers anyway replies without an id, which the stdio backend
+// rejects — so the list fails and every tool looks unknown.
+func internalListRequest(params map[string]any) *backend.Request {
+	return &backend.Request{JSONRPC: "2.0", ID: "stdio-tools-list-" + newRequestID(), Method: "tools/list", Params: params}
+}
+
 // fetchTools returns one backend's tool list with the gateway pipeline
 // applied: breaker check, response cache, tool filter. A JSON-RPC
 // error from the backend is returned as a Go error so the caller can
@@ -199,7 +208,7 @@ func (s *stdioSession) fetchTools(ctx context.Context, log *slog.Logger, snap ba
 	if err := snap.breaker.Allow(); err != nil {
 		return nil, err
 	}
-	listReq := &backend.Request{JSONRPC: "2.0", Method: "tools/list", Params: params}
+	listReq := internalListRequest(params)
 	ttl := g.cacheTTL(snap.cfg, listReq)
 	var key string
 	if ttl > 0 {
@@ -271,7 +280,7 @@ func (s *stdioSession) callTool(ctx context.Context, log *slog.Logger, req *back
 		// passing the call request through would send its name and
 		// arguments as tools/list params to every backend (and
 		// pollute the tools/list cache key).
-		listReq := &backend.Request{JSONRPC: "2.0", Method: "tools/list"}
+		listReq := internalListRequest(nil)
 		if _, errResp := s.aggregateTools(ctx, log, listReq); errResp != nil {
 			errResp.ID = id
 			return errResp
