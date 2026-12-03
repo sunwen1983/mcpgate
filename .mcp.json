@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "mcpgate": {
+      "args": [
+        "run",
+        "--rm",
+        "-i",
+        "ghcr.io/sunwen1983/mcpgate:main",
+        "-config",
+        "/app/config.yaml",
+        "-stdio"
+      ],
+      "command": "docker"
+    }
+  }
+}
