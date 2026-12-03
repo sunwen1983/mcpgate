@@ -59,7 +59,7 @@ go install github.com/sunwen1983/mcpgate/cmd/mcpgate@latest
 
 # Or Docker — the image ships the gateway plus the echo demo backend,
 # so it serves on :8080 with no config file of your own (demo key
-# "demo-key-123" — rotate it for real use, as with the example config)
+# "test-only-demo-key" — rotate it for real use, as with the example config)
 docker run --rm -p 8080:8080 ghcr.io/sunwen1983/mcpgate:main
 ```
 
@@ -73,7 +73,7 @@ binaries for Linux, macOS, and Windows are attached to every
 go build -o mcpgate ./cmd/mcpgate
 go build -o echo-backend ./examples/echo-backend
 
-# Run (examples/config.yaml uses the demo key "demo-key-123" — rotate it)
+# Run (examples/config.yaml uses the demo key "test-only-demo-key" — rotate it)
 ./mcpgate -config examples/config.yaml
 ```
 
@@ -82,7 +82,7 @@ List tools through the gateway:
 ```bash
 curl -X POST http://localhost:8080/mcp/echo \
   -H 'Content-Type: application/json' \
-  -H 'X-API-Key: demo-key-123' \
+  -H 'X-API-Key: test-only-demo-key' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
@@ -91,7 +91,7 @@ Call a tool:
 ```bash
 curl -X POST http://localhost:8080/mcp/echo \
   -H 'Content-Type: application/json' \
-  -H 'X-API-Key: demo-key-123' \
+  -H 'X-API-Key: test-only-demo-key' \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add","arguments":{"a":2,"b":3}}}'
 # {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"5"}]}}
 ```
@@ -220,7 +220,7 @@ mcpgate is configured with one YAML file. Minimal example:
 listen: ":8080"
 
 api_keys:
-  - key: "demo-key-123"      # X-API-Key or Bearer token
+  - key: "test-only-demo-key"      # X-API-Key or Bearer token
     name: "demo"
 default_rate_limit:
   requests_per_second: 10

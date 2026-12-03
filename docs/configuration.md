@@ -6,7 +6,7 @@ The full configuration reference for mcpgate: one YAML file. The guides that exp
 listen: ":8080"
 
 api_keys:
-  - key: "demo-key-123"      # X-API-Key or Bearer token
+  - key: "test-only-demo-key"      # X-API-Key or Bearer token
     name: "demo"              # appears in logs/metrics, never the key itself
     # scopes: ["tools:read"]  # scopes this key holds (see "Per-tool authorization")
     rate_limit:               # optional per-key override

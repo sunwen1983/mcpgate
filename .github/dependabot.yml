@@ -1,0 +1,14 @@
+# Dependabot keeps GitHub Actions and Go dependencies up to date.
+# Actions are pinned to full commit SHAs (see .github/workflows/);
+# Dependabot PRs update the SHA while keeping the version tag in the
+# trailing comment, so pinning stays verifiable after each bump.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "weekly"

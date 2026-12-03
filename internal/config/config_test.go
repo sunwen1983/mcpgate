@@ -51,7 +51,7 @@ backends:
   - name: "remote"
     transport: "http"
     url: "http://localhost:9000/mcp"
-    auth: {type: "bearer", token: "backend-token"}
+    auth: {type: "bearer", token: "test-only-backend-token"}
 `
 
 func TestLoadValid(t *testing.T) {
@@ -85,7 +85,7 @@ func TestLoadValid(t *testing.T) {
 	if !ok {
 		t.Fatal("FindBackend(remote) not found")
 	}
-	if remote.Auth.Type != "bearer" || remote.Auth.Token != "backend-token" {
+	if remote.Auth.Type != "bearer" || remote.Auth.Token != "test-only-backend-token" {
 		t.Errorf("remote auth = %+v, want bearer", remote.Auth)
 	}
 	// Per-key override wins; otherwise the default applies.

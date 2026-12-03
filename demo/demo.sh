@@ -12,7 +12,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 GATEWAY_PORT=8080
-API_KEY="demo-key-123"
+API_KEY="test-only-demo-key"
 BASE="http://localhost:$GATEWAY_PORT"
 WORK=/tmp/mcpgate-demo
 GATEWAY_PID=""

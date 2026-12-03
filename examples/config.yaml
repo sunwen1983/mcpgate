@@ -16,7 +16,7 @@ listen: ":8080"
 # Clients authenticate with X-API-Key or `Authorization: Bearer <key>`.
 # Rotate these before any real deployment; the demo key below is public.
 api_keys:
-  - key: "demo-key-123"
+  - key: "test-only-demo-key"
     name: "demo"
     rate_limit:
       requests_per_second: 5
@@ -32,7 +32,7 @@ default_rate_limit:
 # replica enforces its own per-key budget.
 # redis:
 #   addr: "localhost:6379"
-#   # password: "replace-with-the-redis-password"  # AUTH password; never logged
+#   # password: "test-only-not-a-real-password"  # AUTH password; never logged
 #   # db: 0
 #   # key_prefix: "mcpgate:"
 

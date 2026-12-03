@@ -353,7 +353,7 @@ func TestHTTPBackend(t *testing.T) {
 		Name:      "remote",
 		Transport: "http",
 		URL:       srv.URL,
-		Auth:      config.BackendAuth{Type: "bearer", Token: "backend-secret"},
+		Auth:      config.BackendAuth{Type: "bearer", Token: "test-only-backend-secret"},
 		Timeout:   config.Duration(5 * time.Second),
 	}
 	b, err := backend.New(cfg)
@@ -367,7 +367,7 @@ func TestHTTPBackend(t *testing.T) {
 	if resp.Result["echo"] != "tools/list" {
 		t.Errorf("Result = %v", resp.Result)
 	}
-	if gotAuth != "Bearer backend-secret" {
+	if gotAuth != "Bearer test-only-backend-secret" {
 		t.Errorf("Authorization = %q, want bearer token", gotAuth)
 	}
 }
@@ -928,7 +928,7 @@ func TestHTTPBackendAuthWinsOverInjectedHeader(t *testing.T) {
 		Name:      "remote",
 		Transport: "http",
 		URL:       srv.URL,
-		Auth:      config.BackendAuth{Type: "bearer", Token: "backend-secret"},
+		Auth:      config.BackendAuth{Type: "bearer", Token: "test-only-backend-secret"},
 		Headers:   map[string]string{"Authorization": "injected-value"},
 		Timeout:   config.Duration(5 * time.Second),
 	}
@@ -939,7 +939,7 @@ func TestHTTPBackendAuthWinsOverInjectedHeader(t *testing.T) {
 	if _, err := b.Call(context.Background(), &backend.Request{JSONRPC: "2.0", ID: 1, Method: "tools/list"}); err != nil {
 		t.Fatalf("Call: %v", err)
 	}
-	if gotAuth != "Bearer backend-secret" {
+	if gotAuth != "Bearer test-only-backend-secret" {
 		t.Errorf("Authorization = %q, want backend auth to win", gotAuth)
 	}
 }
