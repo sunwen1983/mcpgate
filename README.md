@@ -172,7 +172,13 @@ Logs go to stderr; stdout carries protocol traffic only.
    already in flight on it may fail the same way.
    Sending the process `SIGHUP` (`kill -HUP <pid>`)
    triggers the same reload, for operators without an API key; an
-   invalid config is logged and ignored either way. Anything
+   invalid config is logged and ignored either way. A reload that
+   changes the visible tool list (per-tool scopes, a backend added or
+   removed or repointed, a tool filter or schema rewrites) also sends
+   a `notifications/tools/list_changed` message to a connected stdio
+   client, so it re-lists instead of keeping the old list; HTTP
+   clients have no persistent connection to push to, so they learn
+   the new list on their next `tools/list`. Anything
    else (listen address, TLS, Redis, OIDC/OAuth endpoints) is reported
    in `requires_restart` and needs a restart; an invalid config is
    rejected whole with `400` and the running config keeps serving.

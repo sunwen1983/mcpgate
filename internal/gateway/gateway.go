@@ -116,6 +116,16 @@ type Gateway struct {
 	oauth      *auth.Introspector
 	limiters   map[string]rateLimiter // key name -> limiter
 	limitersMu sync.Mutex
+	// toolsChangedMu guards onToolsChanged.
+	toolsChangedMu sync.Mutex
+	// onToolsChanged, when set, is called after a config reload that
+	// changes the visible tool list (see configDiff.listChanged).
+	// The stdio transport registers a sender that writes
+	// notifications/tools/list_changed to its client; the HTTP
+	// transport registers none — it holds no persistent client
+	// connection to push to, so HTTP clients learn the new list on
+	// their next tools/list.
+	onToolsChanged func()
 	// redisClient is nil when Redis is not configured or was
 	// unreachable at startup; limiters then fall back to in-process.
 	redisClient *redis.Client
@@ -291,6 +301,31 @@ func (g *Gateway) Close() {
 	}
 	if g.redisClient != nil {
 		_ = g.redisClient.Close()
+	}
+}
+
+// setToolsChangedHandler registers the callback invoked after a
+// reload that changes the visible tool list. ServeStdio registers a
+// sender that writes notifications/tools/list_changed to its client.
+// A nil handler clears the registration, so a finished stdio session
+// stops receiving notifications.
+func (g *Gateway) setToolsChangedHandler(fn func()) {
+	g.toolsChangedMu.Lock()
+	defer g.toolsChangedMu.Unlock()
+	g.onToolsChanged = fn
+}
+
+// notifyToolsChanged invokes the registered tools-changed handler, if
+// any. Callers invoke it after a successful reload, outside the
+// gateway lock: a slow notification sink must not stall reloads or
+// requests. A nil handler (the HTTP transport registers none) is a
+// no-op.
+func (g *Gateway) notifyToolsChanged() {
+	g.toolsChangedMu.Lock()
+	fn := g.onToolsChanged
+	g.toolsChangedMu.Unlock()
+	if fn != nil {
+		fn()
 	}
 }
 

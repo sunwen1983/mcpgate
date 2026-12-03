@@ -24,6 +24,18 @@
 // health checker; removing one stops its health checker and closes
 // it, and a request already in flight on it may fail the same way.
 //
+// A reload that changes the visible tool list — a tool_scopes change,
+// a backend added or removed, a backend's connection rebuilt, or a
+// backend's tool filter or schema rewrites changed — also notifies
+// the stdio client with notifications/tools/list_changed, so a
+// connected client re-lists instead of keeping the old list until
+// reconnect. The HTTP transport has no persistent client connection
+// to push to, so HTTP clients learn the new list on their next
+// tools/list. The same reload clears the affected backend's cache
+// when its tool filter or rewrites change: the filter and rewrites
+// are applied before a response is cached, so without the clear the
+// next list would still serve the old view.
+//
 // GET /admin/status reports the runtime state an operator needs after
 // a reload: uptime, when the config was last loaded, the API key names,
 // and every backend's breaker and health state. Key values and backend
@@ -56,7 +68,12 @@ var errReloadUnavailable = errors.New("config reload is unavailable: gateway was
 // live. It is the shared implementation behind POST /admin/reload and
 // the SIGHUP handler: an invalid config is rejected whole and the
 // running config keeps serving untouched. It returns the same
-// reloaded / requires-restart lists as the admin endpoint.
+// reloaded / requires-restart lists as the admin endpoint. When the
+// reload changes the visible tool list, it notifies the registered
+// tools-changed handler after the swap (see notifyToolsChanged): the
+// stdio transport sends notifications/tools/list_changed to its
+// client, so a connected client re-lists instead of keeping the old
+// list until reconnect.
 func (g *Gateway) ReloadFromFile() (reloaded, requiresRestart []string, err error) {
 	g.mu.RLock()
 	configPath := g.configPath
@@ -70,13 +87,18 @@ func (g *Gateway) ReloadFromFile() (reloaded, requiresRestart []string, err erro
 		metrics.ConfigReloads.WithLabelValues("rejected").Inc()
 		return nil, nil, fmt.Errorf("invalid config: %w", err)
 	}
-	reloaded, requiresRestart, err = g.reload(newCfg)
+	d, err := g.reload(newCfg)
 	if err != nil {
 		metrics.ConfigReloads.WithLabelValues("rejected").Inc()
 		return nil, nil, err
 	}
 	metrics.ConfigReloads.WithLabelValues("applied").Inc()
-	return reloaded, requiresRestart, nil
+	if d.toolsListChanged() {
+		// Outside the gateway lock: reload returns unlocked, so a
+		// slow notification sink cannot stall reloads or requests.
+		g.notifyToolsChanged()
+	}
+	return d.reloaded, d.requiresRestart, nil
 }
 
 // configDiff is the result of comparing the running config with a newly
@@ -84,6 +106,16 @@ func (g *Gateway) ReloadFromFile() (reloaded, requiresRestart []string, err erro
 type configDiff struct {
 	reloaded        []string
 	requiresRestart []string
+	// listChanged reports whether the diff changes what a tools/list
+	// call returns: a tool_scopes change, a backend added or removed,
+	// a backend's connection rebuilt (a new server may expose
+	// different tools), or a backend's tool filter or schema rewrites
+	// changed. API keys, rate limits, breakers, caches, health
+	// checks, and response rewrites leave the list alone. The
+	// gateway notifies connected stdio clients when this is set (see
+	// ReloadFromFile), so they re-list instead of keeping the old
+	// list until reconnect.
+	listChanged bool
 	// backendUpdates holds the new config for every backend whose
 	// reloadable fields changed (keyed by backend name).
 	backendUpdates map[string]config.Backend
@@ -120,6 +152,7 @@ func diffConfigs(old, new *config.Config) configDiff {
 	}
 	if !reflect.DeepEqual(old.ToolScopes, new.ToolScopes) {
 		d.reloaded = append(d.reloaded, "tool_scopes")
+		d.listChanged = true
 	}
 	if !reflect.DeepEqual(old.DefaultRateLimit, new.DefaultRateLimit) {
 		d.reloaded = append(d.reloaded, "default_rate_limit")
@@ -152,6 +185,7 @@ func diffConfigs(old, new *config.Config) configDiff {
 		if _, ok := newByName[name]; !ok {
 			d.reloaded = append(d.reloaded, "backends."+name+".removed")
 			d.backendsRemoved = append(d.backendsRemoved, name)
+			d.listChanged = true
 		}
 	}
 	for name, nb := range newByName {
@@ -159,19 +193,23 @@ func diffConfigs(old, new *config.Config) configDiff {
 		if !ok {
 			d.reloaded = append(d.reloaded, "backends."+name+".added")
 			d.backendsAdded[name] = nb
+			d.listChanged = true
 			continue
 		}
 		if len(backendIdentityChanges(ob, nb)) > 0 {
 			d.reloaded = append(d.reloaded, "backends."+name+".connection")
 			d.backendIdentityUpdates[name] = nb
+			d.listChanged = true
 		}
 		if !reflect.DeepEqual(ob.ToolFilter, nb.ToolFilter) {
 			d.reloaded = append(d.reloaded, "backends."+name+".tool_filter")
 			d.backendUpdates[name] = nb
+			d.listChanged = true
 		}
 		if !reflect.DeepEqual(ob.SchemaRewrites, nb.SchemaRewrites) {
 			d.reloaded = append(d.reloaded, "backends."+name+".schema_rewrites")
 			d.backendUpdates[name] = nb
+			d.listChanged = true
 		}
 		if !reflect.DeepEqual(ob.ResponseRewrites, nb.ResponseRewrites) {
 			d.reloaded = append(d.reloaded, "backends."+name+".response_rewrites")
@@ -194,6 +232,12 @@ func diffConfigs(old, new *config.Config) configDiff {
 	sort.Strings(d.requiresRestart)
 	sort.Strings(d.backendsRemoved)
 	return d
+}
+
+// toolsListChanged reports whether the diff changes what a tools/list
+// call returns (see configDiff.listChanged).
+func (d configDiff) toolsListChanged() bool {
+	return d.listChanged
 }
 
 // backendIdentityChanges names the connection-identity fields that
@@ -240,7 +284,9 @@ func backendIdentityChanges(old, new config.Backend) []string {
 // effect immediately and the rest is reported as requiring a restart.
 // It takes the write lock, so a request in flight keeps the snapshot
 // it started with and the next request sees the new config whole —
-// never a half-applied mix.
+// never a half-applied mix. It returns the diff, so the caller can
+// tell (after the lock is released) whether the visible tool list
+// changed and notify clients.
 //
 // A backend whose connection identity changed gets a fresh client,
 // built with the same factory as startup. The replacements are built
@@ -259,7 +305,7 @@ func backendIdentityChanges(old, new config.Backend) []string {
 // flight on it may fail the same way. Either way the rest of the
 // gateway is untouched: other backends keep serving through the
 // reload.
-func (g *Gateway) reload(newCfg *config.Config) (reloaded, requiresRestart []string, err error) {
+func (g *Gateway) reload(newCfg *config.Config) (configDiff, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	d := diffConfigs(g.cfg, newCfg)
@@ -276,7 +322,7 @@ func (g *Gateway) reload(newCfg *config.Config) (reloaded, requiresRestart []str
 			for _, done := range added {
 				_ = done.Close()
 			}
-			return nil, nil, fmt.Errorf("cannot build backend %s: %w", name, err)
+			return configDiff{}, fmt.Errorf("cannot build backend %s: %w", name, err)
 		}
 		added[name] = be
 	}
@@ -290,7 +336,7 @@ func (g *Gateway) reload(newCfg *config.Config) (reloaded, requiresRestart []str
 			for _, done := range added {
 				_ = done.Close()
 			}
-			return nil, nil, fmt.Errorf("cannot rebuild backend %s: %w", name, err)
+			return configDiff{}, fmt.Errorf("cannot rebuild backend %s: %w", name, err)
 		}
 		rebuilt[name] = be
 	}
@@ -374,6 +420,19 @@ func (g *Gateway) reload(newCfg *config.Config) (reloaded, requiresRestart []str
 		if !reflect.DeepEqual(st.cfg.HealthCheck, nb.HealthCheck) {
 			g.restartHealthCheckerLocked(st, nb)
 		}
+		if !reflect.DeepEqual(st.cfg.ToolFilter, nb.ToolFilter) ||
+			!reflect.DeepEqual(st.cfg.SchemaRewrites, nb.SchemaRewrites) ||
+			!reflect.DeepEqual(st.cfg.ResponseRewrites, nb.ResponseRewrites) {
+			// The filter and the rewrites are applied before a
+			// response is cached, so a cached tools/list (or a
+			// cached tools/call) still carries the old view after
+			// either changes: drop the cache so the next request
+			// refetches under the new config. Without this a
+			// client told the list changed would re-list into the
+			// same stale answer. (A connection rebuild clears
+			// above, for the same reason.)
+			st.cache.Clear()
+		}
 		st.cfg.ToolFilter = nb.ToolFilter
 		st.cfg.SchemaRewrites = nb.SchemaRewrites
 		st.cfg.ResponseRewrites = nb.ResponseRewrites
@@ -383,7 +442,7 @@ func (g *Gateway) reload(newCfg *config.Config) (reloaded, requiresRestart []str
 	}
 	g.cfg = newCfg
 	g.loadedAt = time.Now()
-	return d.reloaded, d.requiresRestart, nil
+	return d, nil
 }
 
 // resetLimitersLocked drops the cached rate limiter for every API key
