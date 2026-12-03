@@ -25,6 +25,11 @@ package gateway
 // spawn the process already controls it, exactly like any other stdio
 // MCP server. Callers must keep stdout reserved for protocol traffic:
 // in stdio mode the process logger writes to stderr (see cmd/mcpgate).
+//
+// A config reload that changes the visible tool list sends the client
+// a notifications/tools/list_changed message (see notifyToolsChanged),
+// so a connected client re-lists instead of keeping the old list
+// until reconnect.
 
 import (
 	"bufio"
@@ -35,6 +40,7 @@ import (
 	"io"
 	"log/slog"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/sunwen1983/mcpgate/internal/backend"
@@ -56,6 +62,12 @@ const defaultProtocolVersion = "2025-03-26"
 // is written as one JSON line. It returns nil on a clean EOF.
 func (g *Gateway) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
 	s := &stdioSession{g: g, enc: json.NewEncoder(out)}
+	// A config reload that changes the visible tool list notifies
+	// this client (see notifyToolsChanged); the registration ends
+	// with the session, so a later reload never writes to a dead
+	// stream.
+	g.setToolsChangedHandler(s.notifyToolsChanged)
+	defer g.setToolsChangedHandler(nil)
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 0, 64<<10), 10<<20)
 	for scanner.Scan() {
@@ -73,9 +85,31 @@ func (g *Gateway) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) e
 
 // stdioSession is the per-stream state of one ServeStdio call.
 type stdioSession struct {
-	g         *Gateway
-	enc       *json.Encoder
+	g   *Gateway
+	enc *json.Encoder
+	// wmu serializes stdout writes: responses from the scan loop and
+	// list_changed notifications from a reload (which lands on the
+	// SIGHUP goroutine) must never interleave mid-line.
+	wmu       sync.Mutex
 	toolOwner map[string]string // tool name -> backend name, built by tools/list
+}
+
+// jsonRPCNotification is a server-initiated JSON-RPC notification: a
+// method with no id, so the client sends no response.
+type jsonRPCNotification struct {
+	JSONRPC string `json:"jsonrpc"`
+	Method  string `json:"method"`
+}
+
+// notifyToolsChanged writes a notifications/tools/list_changed message
+// to the client: the visible tool list changed under a config reload,
+// so the client should re-list instead of trusting the list it
+// already has. It shares the session's write mutex with write, so
+// the notification can never interleave with a response line.
+func (s *stdioSession) notifyToolsChanged() {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	_ = s.enc.Encode(jsonRPCNotification{JSONRPC: "2.0", Method: "notifications/tools/list_changed"})
 }
 
 // handleLine processes one raw JSON-RPC message.
@@ -107,6 +141,8 @@ func (s *stdioSession) handleLine(ctx context.Context, line []byte) {
 // shapes built here; a broken output stream surfaces on the next read
 // or at EOF handling in ServeStdio.
 func (s *stdioSession) write(resp *backend.Response) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
 	_ = s.enc.Encode(resp)
 }
 

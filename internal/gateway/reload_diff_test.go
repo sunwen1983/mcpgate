@@ -48,85 +48,91 @@ func TestDiffConfigs(t *testing.T) {
 		return false
 	}
 	cases := []struct {
-		name        string
-		new         *config.Config
-		wantReload  []string
-		wantRestart []string
+		name            string
+		new             *config.Config
+		wantReload      []string
+		wantRestart     []string
+		wantListChanged bool
 	}{
-		{"no change", with(func(*config.Config) {}), nil, nil},
+		{"no change", with(func(*config.Config) {}), nil, nil, false},
 		{"listen change", with(func(c *config.Config) { c.Listen = ":9090" }),
-			nil, []string{"listen"}},
+			nil, []string{"listen"}, false},
 		{"api key added", with(func(c *config.Config) {
 			c.APIKeys = append(c.APIKeys, config.APIKey{Key: "key-carol", Name: "carol"})
-		}), []string{"api_keys"}, nil},
+		}), []string{"api_keys"}, nil, false},
 		{"tool scopes change", with(func(c *config.Config) {
 			c.ToolScopes = map[string][]string{"echo": {"tools:read"}}
-		}), []string{"tool_scopes"}, nil},
+		}), []string{"tool_scopes"}, nil, true},
 		{"default rate limit change", with(func(c *config.Config) {
 			c.DefaultRateLimit = config.RateLimit{Rate: 50, Burst: 50}
-		}), []string{"default_rate_limit"}, nil},
+		}), []string{"default_rate_limit"}, nil, false},
 		{"tls change", with(func(c *config.Config) {
 			c.TLS = &config.TLSConfig{CertFile: "cert.pem", KeyFile: "key.pem"}
-		}), nil, []string{"tls"}},
+		}), nil, []string{"tls"}, false},
 		{"redis change", with(func(c *config.Config) {
 			c.Redis = &config.RedisConfig{Addr: "localhost:6379"}
-		}), nil, []string{"redis"}},
+		}), nil, []string{"redis"}, false},
 		{"backend added", with(func(c *config.Config) {
 			c.Backends = append(c.Backends, config.Backend{Name: "second", Transport: "http", URL: "http://localhost:2"})
-		}), []string{"backends.second.added"}, nil},
+		}), []string{"backends.second.added"}, nil, true},
 		{"backend removed", with(func(c *config.Config) {
 			c.Backends = nil
-		}), []string{"backends.fake.removed"}, nil},
+		}), []string{"backends.fake.removed"}, nil, true},
 		{"backend added and removed", with(func(c *config.Config) {
 			c.Backends = []config.Backend{{Name: "second", Transport: "http", URL: "http://localhost:2"}}
-		}), []string{"backends.fake.removed", "backends.second.added"}, nil},
+		}), []string{"backends.fake.removed", "backends.second.added"}, nil, true},
 		{"backend timeout change", with(func(c *config.Config) {
 			c.Backends[0].Timeout = config.Duration(10 * time.Second)
-		}), []string{"backends.fake.connection"}, nil},
+		}), []string{"backends.fake.connection"}, nil, true},
 		{"backend url change", with(func(c *config.Config) {
 			c.Backends[0].URL = "http://localhost:2/unused"
-		}), []string{"backends.fake.connection"}, nil},
+		}), []string{"backends.fake.connection"}, nil, true},
 		{"backend auth change", with(func(c *config.Config) {
 			c.Backends[0].Auth = config.BackendAuth{Type: "bearer", Token: "x"}
-		}), []string{"backends.fake.connection"}, nil},
+		}), []string{"backends.fake.connection"}, nil, true},
 		{"backend transport change", with(func(c *config.Config) {
 			c.Backends[0].Transport = "stdio"
 			c.Backends[0].Command = []string{"server"}
 			c.Backends[0].URL = ""
-		}), []string{"backends.fake.connection"}, nil},
+		}), []string{"backends.fake.connection"}, nil, true},
 		{"backend endpoints change", with(func(c *config.Config) {
 			c.Backends[0].Endpoints = []string{"http://localhost:2", "http://localhost:3"}
 			c.Backends[0].URL = ""
-		}), []string{"backends.fake.connection"}, nil},
+		}), []string{"backends.fake.connection"}, nil, true},
 		{"backend strategy change", with(func(c *config.Config) {
 			c.Backends[0].Endpoints = []string{"http://localhost:1", "http://localhost:2"}
 			c.Backends[0].URL = ""
 			c.Backends[0].Strategy = "least_connections"
-		}), []string{"backends.fake.connection"}, nil},
+		}), []string{"backends.fake.connection"}, nil, true},
 		{"backend headers change", with(func(c *config.Config) {
 			c.Backends[0].Headers = map[string]string{"X-Tenant": "acme"}
-		}), []string{"backends.fake.connection"}, nil},
+		}), []string{"backends.fake.connection"}, nil, true},
 		{"backend url and tool filter change", with(func(c *config.Config) {
 			c.Backends[0].URL = "http://localhost:2/unused"
 			c.Backends[0].ToolFilter = config.ToolFilter{Deny: []string{"echo"}}
-		}), []string{"backends.fake.connection", "backends.fake.tool_filter"}, nil},
+		}), []string{"backends.fake.connection", "backends.fake.tool_filter"}, nil, true},
 		{"backend tool filter change", with(func(c *config.Config) {
 			c.Backends[0].ToolFilter = config.ToolFilter{Deny: []string{"echo"}}
-		}), []string{"backends.fake.tool_filter"}, nil},
+		}), []string{"backends.fake.tool_filter"}, nil, true},
+		{"backend schema rewrites change", with(func(c *config.Config) {
+			c.Backends[0].SchemaRewrites = []config.SchemaRewrite{
+				{Tool: "echo", RenameArguments: map[string]string{"text": "message"}},
+			}
+		}), []string{"backends.fake.schema_rewrites"}, nil, true},
 		{"backend breaker change", with(func(c *config.Config) {
 			c.Backends[0].Breaker.FailureThreshold = 5
-		}), []string{"backends.fake.breaker"}, nil},
+		}), []string{"backends.fake.breaker"}, nil, false},
 		{"backend cache change", with(func(c *config.Config) {
 			c.Backends[0].Cache.ToolsListTTL = config.Duration(2 * time.Minute)
-		}), []string{"backends.fake.cache"}, nil},
+		}), []string{"backends.fake.cache"}, nil, false},
 		{"backend health check change", with(func(c *config.Config) {
 			c.Backends[0].HealthCheck.Interval = config.Duration(time.Second)
-		}), []string{"backends.fake.health_check"}, nil},
+		}), []string{"backends.fake.health_check"}, nil, false},
 		{"backend response rewrites change", with(func(c *config.Config) {
 			c.Backends[0].ResponseRewrites = []config.ResponseRewrite{
 				{Tool: "echo", RenameFields: map[string]string{"user_id": "userId"}},
 			}
-		}), []string{"backends.fake.response_rewrites"}, nil},
+		}), []string{"backends.fake.response_rewrites"}, nil, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -146,6 +152,9 @@ func TestDiffConfigs(t *testing.T) {
 			}
 			if len(tc.wantRestart) == 0 && len(d.requiresRestart) != 0 {
 				t.Errorf("requires_restart = %v, want empty", d.requiresRestart)
+			}
+			if d.toolsListChanged() != tc.wantListChanged {
+				t.Errorf("toolsListChanged() = %v, want %v", d.toolsListChanged(), tc.wantListChanged)
 			}
 		})
 	}

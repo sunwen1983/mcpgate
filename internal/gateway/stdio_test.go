@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -393,6 +394,136 @@ func TestStdioNotificationProducesNoOutput(t *testing.T) {
 	}
 	if fake.NotificationCount() != 1 {
 		t.Errorf("backend notifications = %d, want 1 forwarded", fake.NotificationCount())
+	}
+}
+
+// A config reload that changes the visible tool list notifies the
+// stdio client with notifications/tools/list_changed, so a connected
+// client re-lists instead of keeping the old list until reconnect.
+// Regression test for the gap QuanTradin reported on r/mcp (Dec 3,
+// 2026): tool_scopes changed mid-flight and connected clients never
+// heard about it — the gateway sent no list_changed at all.
+func TestStdioReloadNotifiesToolsChanged(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte(reloadTestConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	fake := toolsListBackend()
+	g := gateway.NewTestGatewayWithConfigPath(t, cfg,
+		func(c config.Backend) (backend.Backend, error) { return fake, nil }, path)
+
+	// Interactive pipes: the test drives stdin and reads stdout line
+	// by line while the reload lands from the test goroutine, the
+	// way SIGHUP lands from the signal handler in production.
+	stdinR, stdinW := io.Pipe()
+	stdoutR, stdoutW := io.Pipe()
+	lines := make(chan string, 16)
+	go func() {
+		sc := bufio.NewScanner(stdoutR)
+		sc.Buffer(make([]byte, 0, 64<<10), 10<<20)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+		close(lines)
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- g.ServeStdio(ctx, stdinR, stdoutW) }()
+
+	nextLine := func(want string) string {
+		t.Helper()
+		select {
+		case line, ok := <-lines:
+			if !ok {
+				t.Fatalf("stdout closed, want a line for %s", want)
+			}
+			return line
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s", want)
+			return ""
+		}
+	}
+	send := func(line string) {
+		t.Helper()
+		if _, err := io.WriteString(stdinW, line+"\n"); err != nil {
+			t.Fatalf("write stdin: %v", err)
+		}
+	}
+	listTools := func(line string) []string {
+		t.Helper()
+		var resp backend.Response
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			t.Fatalf("stdout line is not JSON-RPC: %q: %v", line, err)
+		}
+		if resp.Error != nil {
+			t.Fatalf("tools/list errored: %v", resp.Error)
+		}
+		return toolNames(t, resp)
+	}
+
+	send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`)
+	nextLine("initialize response")
+	send(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	if got := listTools(nextLine("tools/list")); len(got) != 3 {
+		t.Fatalf("tools before reload = %v, want 3", got)
+	}
+	if n := fake.Calls(); n != 1 {
+		t.Fatalf("backend calls = %d, want 1 (list cached after first call)", n)
+	}
+
+	// Deny one tool and reload from the file, as SIGHUP would.
+	next := strings.Replace(reloadTestConfig,
+		"    timeout: 5s\n",
+		"    timeout: 5s\n    tool_filter:\n      deny: [drop_table]\n", 1)
+	if err := os.WriteFile(path, []byte(next), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, _, err := g.ReloadFromFile()
+	if err != nil {
+		t.Fatalf("ReloadFromFile: %v", err)
+	}
+	if !contains(reloaded, "backends.fake.tool_filter") {
+		t.Errorf("reloaded = %v, want backends.fake.tool_filter", reloaded)
+	}
+
+	// The client is told the list changed, before it re-lists.
+	var notif struct {
+		JSONRPC string `json:"jsonrpc"`
+		Method  string `json:"method"`
+		ID      any    `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(nextLine("list_changed notification")), &notif); err != nil {
+		t.Fatalf("notification is not JSON-RPC: %v", err)
+	}
+	if notif.JSONRPC != "2.0" || notif.Method != "notifications/tools/list_changed" || notif.ID != nil {
+		t.Errorf("notification = %+v, want a notifications/tools/list_changed notification (no id)", notif)
+	}
+
+	// And the re-list shows the new filter: the denied tool is gone,
+	// which also proves the reload cleared the cached list.
+	send(`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
+	if got := listTools(nextLine("tools/list after reload")); len(got) != 2 {
+		t.Errorf("tools after reload = %v, want 2 (drop_table denied)", got)
+	}
+	if n := fake.Calls(); n != 2 {
+		t.Errorf("backend calls = %d, want 2 (cached list cleared on reload)", n)
+	}
+
+	// Clean EOF: closing stdin ends ServeStdio.
+	_ = stdinW.Close()
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Errorf("ServeStdio: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServeStdio did not return after stdin EOF")
 	}
 }
 

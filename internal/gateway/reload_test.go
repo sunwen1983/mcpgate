@@ -47,6 +47,13 @@ backends:
 // loads it, and serves a gateway that reloads from that file. It
 // returns the server and a rewrite function for the next config.
 func newReloadTestServer(t *testing.T, content string) (*httptest.Server, func(string)) {
+	return newReloadTestServerWithFake(t, content, &fakeBackend{})
+}
+
+// newReloadTestServerWithFake is newReloadTestServer with a
+// caller-supplied backend, for tests that assert on tools/list
+// contents or backend call counts across a reload.
+func newReloadTestServerWithFake(t *testing.T, content string, fake *fakeBackend) (*httptest.Server, func(string)) {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
@@ -57,7 +64,6 @@ func newReloadTestServer(t *testing.T, content string) (*httptest.Server, func(s
 	if err != nil {
 		t.Fatalf("config.Load: %v", err)
 	}
-	fake := &fakeBackend{}
 	srv := gateway.NewTestServerWithConfigPath(t, cfg, fake, path)
 	rewrite := func(next string) {
 		if err := os.WriteFile(path, []byte(next), 0o600); err != nil {
@@ -292,6 +298,70 @@ func TestReloadToolFilter(t *testing.T) {
 	status, _, _ = post(t, srv, "/mcp/fake", "key-alice", callBody)
 	if status != http.StatusForbidden {
 		t.Errorf("after reload: status = %d, want 403", status)
+	}
+}
+
+// A tools/list response is cached, so a reload that changes the tool
+// filter must clear that cache: without the clear the next list still
+// shows the denied tool until the TTL expires, and a client told the
+// list changed would re-list into the same stale answer.
+func TestReloadClearsToolsListCacheOnFilterChange(t *testing.T) {
+	fake := toolsListBackend()
+	srv, rewrite := newReloadTestServerWithFake(t, reloadTestConfig, fake)
+	defer srv.Close()
+	listBody := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+
+	status, h, data := post(t, srv, "/mcp/fake", "key-alice", listBody)
+	if status != http.StatusOK {
+		t.Fatalf("first list: status = %d, want 200", status)
+	}
+	if h.Get("X-Cache") != "MISS" {
+		t.Errorf("first list X-Cache = %q, want MISS", h.Get("X-Cache"))
+	}
+	if got := toolNames(t, parseRPC(t, data)); len(got) != 3 {
+		t.Fatalf("tools before reload = %v, want 3", got)
+	}
+	if n := fake.Calls(); n != 1 {
+		t.Fatalf("backend calls = %d, want 1", n)
+	}
+
+	// The second list is a cache hit: same tools, no backend call.
+	status, h, data = post(t, srv, "/mcp/fake", "key-alice", listBody)
+	if status != http.StatusOK {
+		t.Fatalf("second list: status = %d, want 200", status)
+	}
+	if h.Get("X-Cache") != "HIT" {
+		t.Errorf("second list X-Cache = %q, want HIT (cache must be active for this test)", h.Get("X-Cache"))
+	}
+	if n := fake.Calls(); n != 1 {
+		t.Fatalf("backend calls = %d, want 1 (cached)", n)
+	}
+
+	rewrite(strings.Replace(reloadTestConfig,
+		"    timeout: 5s\n",
+		"    timeout: 5s\n    tool_filter:\n      deny: [drop_table]\n", 1))
+	status, body := reload(t, srv, "key-alice")
+	if status != http.StatusOK {
+		t.Fatalf("reload: status = %d, want 200 (%v)", status, body)
+	}
+	if !contains(strList(t, body, "reloaded"), "backends.fake.tool_filter") {
+		t.Errorf("reloaded = %v, want backends.fake.tool_filter", body["reloaded"])
+	}
+
+	// The denied tool is gone from the next list, and the list was
+	// refetched rather than served from the pre-reload cache.
+	status, h, data = post(t, srv, "/mcp/fake", "key-alice", listBody)
+	if status != http.StatusOK {
+		t.Fatalf("list after reload: status = %d, want 200", status)
+	}
+	if h.Get("X-Cache") != "MISS" {
+		t.Errorf("list after reload X-Cache = %q, want MISS (cache cleared on reload)", h.Get("X-Cache"))
+	}
+	if got := toolNames(t, parseRPC(t, data)); len(got) != 2 {
+		t.Errorf("tools after reload = %v, want 2 (drop_table denied)", got)
+	}
+	if n := fake.Calls(); n != 2 {
+		t.Errorf("backend calls = %d, want 2 (cached list cleared on reload)", n)
 	}
 }
 
