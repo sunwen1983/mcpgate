@@ -1,5 +1,7 @@
 # mcpgate
 
+[![HOL Guard](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dsunwen1983%252Fmcpgate%26metric%3Drelease)](https://hol.org/registry/plugins/sunwen1983%2Fmcpgate?utm_source=hol_marketplace&utm_medium=plugins_badge&utm_campaign=plugins&utm_content=sunwen1983%2Fmcpgate&ref=plugin-author-c718b589)
+
 [![CI](https://github.com/sunwen1983/mcpgate/actions/workflows/ci.yml/badge.svg)](https://github.com/sunwen1983/mcpgate/actions/workflows/ci.yml) [![Stars](https://img.shields.io/github/stars/sunwen1983/mcpgate?style=flat-square)](https://github.com/sunwen1983/mcpgate/stargazers) [![Last commit](https://img.shields.io/github/last-commit/sunwen1983/mcpgate?style=flat-square)](https://github.com/sunwen1983/mcpgate/commits/main) [![License](https://img.shields.io/github/license/sunwen1983/mcpgate?style=flat-square)](LICENSE) [![Go version](https://img.shields.io/github/go-mod/go-version/sunwen1983/mcpgate?style=flat-square)](go.mod)
 
 **MCP servers exist everywhere. The production layer doesn't.**
