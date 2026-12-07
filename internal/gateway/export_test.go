@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/sunwen1983/mcpgate/internal/backend"
+	"github.com/sunwen1983/mcpgate/internal/cloud"
 	"github.com/sunwen1983/mcpgate/internal/config"
 )
 
@@ -59,6 +60,21 @@ func NewTestGateway(t *testing.T, cfg *config.Config, factory func(config.Backen
 	g, err := newWithBackendFactory(cfg, logger, "", factory)
 	if err != nil {
 		t.Fatalf("newWithBackendFactory: %v", err)
+	}
+	t.Cleanup(g.Close)
+	return g
+}
+
+// NewTestCloudGateway builds a cloud-mode Gateway with a
+// caller-supplied backend factory, for tests that drive the Gateway
+// directly (e.g. the tenant registry tests). The caller owns the
+// store and closes it; the gateway never closes it.
+func NewTestCloudGateway(t *testing.T, cfg *config.Config, store cloud.Store, opts CloudOptions, factory func(config.Backend) (backend.Backend, error)) *Gateway {
+	t.Helper()
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	g, err := newCloudWithBackendFactory(cfg, logger, "", store, opts, factory)
+	if err != nil {
+		t.Fatalf("newCloudWithBackendFactory: %v", err)
 	}
 	t.Cleanup(g.Close)
 	return g

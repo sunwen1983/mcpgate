@@ -411,6 +411,28 @@ func (s *SQLiteStore) ServersForUser(ctx context.Context, userID string) ([]*Ser
 	return out, rows.Err()
 }
 
+// AllServers returns every registered server across all users, with
+// credentials decrypted.
+func (s *SQLiteStore) AllServers(ctx context.Context) ([]*Server, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, user_id, name, transport, url, auth_type, auth_token_enc, auth_user_enc, auth_pass_enc,
+		 headers, timeout_ms, tool_filter, created_at, updated_at
+		 FROM servers ORDER BY user_id, name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Server
+	for rows.Next() {
+		srv, err := s.scanServer(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, srv)
+	}
+	return out, rows.Err()
+}
+
 func (s *SQLiteStore) DeleteServer(ctx context.Context, userID, serverID string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM servers WHERE id = ? AND user_id = ?`, serverID, userID)
 	if err != nil {

@@ -543,6 +543,46 @@ func TestLoadMissingFile(t *testing.T) {
 	}
 }
 
+// TestLoadCloud covers the tenant-mode loader: a config with only
+// listen (no api_keys, no backends) loads for cloud mode, because
+// both come from the SQLite store — while Load still rejects it.
+// Anything else (empty listen, a bad rate limit) is still an error
+// in cloud mode, so a typo in a security-relevant setting cannot
+// slip through the relaxed path.
+func TestLoadCloud(t *testing.T) {
+	minimal := "listen: \":8080\"\n"
+	path := writeTempConfig(t, minimal)
+	if _, err := config.Load(path); err == nil {
+		// sanity: the OSS loader must keep rejecting this file
+		t.Error("Load(minimal) = nil error, want an error")
+	}
+	cfg, err := config.LoadCloud(path)
+	if err != nil {
+		t.Fatalf("LoadCloud(minimal) = %v, want nil error", err)
+	}
+	if cfg.Listen != ":8080" {
+		t.Errorf("LoadCloud listen = %q, want %q", cfg.Listen, ":8080")
+	}
+	if len(cfg.APIKeys) != 0 || len(cfg.Backends) != 0 {
+		t.Errorf("LoadCloud keys/backends = %d/%d, want 0/0", len(cfg.APIKeys), len(cfg.Backends))
+	}
+
+	invalid := map[string]string{
+		"empty listen": "listen: \"\"\n",
+		"bad rate limit": `listen: ":8080"
+default_rate_limit: {requests_per_second: 0, burst: 0}
+`,
+		"bad backend": `listen: ":8080"
+backends: [{name: "b", transport: "grpc", url: "http://x"}]
+`,
+	}
+	for name, content := range invalid {
+		if _, err := config.LoadCloud(writeTempConfig(t, content)); err == nil {
+			t.Errorf("LoadCloud(%s) = nil error, want an error", name)
+		}
+	}
+}
+
 func TestLoadValidToolFilterAndHeaders(t *testing.T) {
 	yaml := `
 listen: ":8080"
