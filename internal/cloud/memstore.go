@@ -2,6 +2,7 @@ package cloud
 
 import (
 	"context"
+	"sort"
 	"sync"
 	"time"
 )
@@ -73,6 +74,27 @@ func (m *MemStore) CreateUser(ctx context.Context, githubID int64, login, avatar
 	return u, nil
 }
 
+func (m *MemStore) UpsertUser(ctx context.Context, githubID int64, login, avatarURL string) (*User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id, ok := m.byGitHub[githubID]; ok {
+		u := m.users[id]
+		u.GitHubLogin = login
+		u.AvatarURL = avatarURL
+		cp := *u
+		return &cp, nil
+	}
+	id, err := newOpaqueID("u_")
+	if err != nil {
+		return nil, err
+	}
+	u := &User{ID: id, GitHubID: githubID, GitHubLogin: login, AvatarURL: avatarURL, Plan: "free", CreatedAt: time.Now()}
+	m.users[id] = u
+	m.byGitHub[githubID] = id
+	cp := *u
+	return &cp, nil
+}
+
 func (m *MemStore) UserByID(ctx context.Context, id string) (*User, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -111,6 +133,34 @@ func (m *MemStore) CreateAPIKey(ctx context.Context, userID, name string) (strin
 	m.keys[id] = k
 	m.byHash[k.KeyHash] = id
 	return plain, k, nil
+}
+
+func (m *MemStore) KeysForUser(ctx context.Context, userID string) ([]*APIKey, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []*APIKey
+	for _, k := range m.keys {
+		if k.UserID != userID {
+			continue
+		}
+		cp := *k
+		if k.LastUsedAt != nil {
+			t := *k.LastUsedAt
+			cp.LastUsedAt = &t
+		}
+		if k.RevokedAt != nil {
+			t := *k.RevokedAt
+			cp.RevokedAt = &t
+		}
+		out = append(out, &cp)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
 }
 
 func (m *MemStore) UserByKeyHash(ctx context.Context, keyHash string) (*User, *APIKey, error) {
@@ -221,6 +271,51 @@ func (m *MemStore) CreateServer(ctx context.Context, userID string, srv *Server)
 	stored.AuthUser = string(userEnc)
 	stored.AuthPass = string(passEnc)
 	m.servers[id] = stored
+	return out, nil
+}
+
+func (m *MemStore) UpdateServer(ctx context.Context, userID string, srv *Server) (*Server, error) {
+	if srv.Name == "" || srv.URL == "" {
+		return nil, errServerNameURLRequired
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	existing, ok := m.servers[srv.ID]
+	if !ok || existing.UserID != userID {
+		return nil, ErrNotFound
+	}
+	for id, s := range m.servers {
+		if id != srv.ID && s.UserID == userID && s.Name == srv.Name {
+			return nil, ErrDuplicateServerName
+		}
+	}
+	tokenEnc, err := Encrypt(m.encKey, []byte(srv.AuthToken))
+	if err != nil {
+		return nil, err
+	}
+	userEnc, err := Encrypt(m.encKey, []byte(srv.AuthUser))
+	if err != nil {
+		return nil, err
+	}
+	passEnc, err := Encrypt(m.encKey, []byte(srv.AuthPass))
+	if err != nil {
+		return nil, err
+	}
+	out := cloneServer(srv)
+	out.ID, out.UserID = existing.ID, userID
+	if out.Transport == "" {
+		out.Transport = "http"
+	}
+	if out.TimeoutMS == 0 {
+		out.TimeoutMS = 10000
+	}
+	out.CreatedAt = existing.CreatedAt
+	out.UpdatedAt = time.Now()
+	stored := cloneServer(out)
+	stored.AuthToken = string(tokenEnc)
+	stored.AuthUser = string(userEnc)
+	stored.AuthPass = string(passEnc)
+	m.servers[existing.ID] = stored
 	return out, nil
 }
 

@@ -40,6 +40,22 @@ func runStoreSuite(t *testing.T, open func(t *testing.T) Store) {
 		if _, err := s.UserByID(ctx, "u_doesnotexist"); err == nil {
 			t.Fatal("UserByID of an unknown id succeeded")
 		}
+		// UpsertUser creates on first sight and updates login/avatar while
+		// keeping the same opaque ID on subsequent logins.
+		u2, err := s.UpsertUser(ctx, 12345, "octocat-renamed", "https://example.com/b.png")
+		if err != nil {
+			t.Fatalf("UpsertUser (existing): %v", err)
+		}
+		if u2.ID != u.ID || u2.GitHubLogin != "octocat-renamed" || u2.AvatarURL != "https://example.com/b.png" {
+			t.Fatalf("UpsertUser (existing) = %+v, want ID %q with updated profile", u2, u.ID)
+		}
+		u3, err := s.UpsertUser(ctx, 67890, "newuser", "https://example.com/c.png")
+		if err != nil {
+			t.Fatalf("UpsertUser (new): %v", err)
+		}
+		if !strings.HasPrefix(u3.ID, "u_") || u3.ID == u.ID || u3.GitHubLogin != "newuser" {
+			t.Fatalf("UpsertUser (new) = %+v", u3)
+		}
 	})
 
 	t.Run("api keys", func(t *testing.T) {
@@ -135,6 +151,30 @@ func runStoreSuite(t *testing.T, open func(t *testing.T) Store) {
 		if _, _, err := s.CreateAPIKey(ctx, u.ID, "fourth"); err == nil {
 			t.Fatal("4th API key succeeded, want ErrTooManyKeys")
 		}
+		// KeysForUser lists only this user's keys, including revoked state and last_used_at.
+		other, _ := s.CreateUser(ctx, 778, "otherkeyuser", "")
+		if _, _, err := s.CreateAPIKey(ctx, other.ID, "other-key"); err != nil {
+			t.Fatalf("CreateAPIKey (other): %v", err)
+		}
+		keys, err := s.KeysForUser(ctx, u.ID)
+		if err != nil {
+			t.Fatalf("KeysForUser: %v", err)
+		}
+		if len(keys) != 3 {
+			t.Fatalf("KeysForUser = %d keys, want 3", len(keys))
+		}
+		revokedCount := 0
+		for _, k := range keys {
+			if k.UserID != u.ID {
+				t.Fatalf("KeysForUser leaked key for %q", k.UserID)
+			}
+			if k.Revoked() {
+				revokedCount++
+			}
+		}
+		if revokedCount != 1 {
+			t.Fatalf("KeysForUser revokedCount = %d, want 1", revokedCount)
+		}
 	})
 
 	t.Run("servers", func(t *testing.T) {
@@ -198,6 +238,34 @@ func runStoreSuite(t *testing.T, open func(t *testing.T) Store) {
 		}
 		if err := s.DeleteServer(ctx, u.ID, "srv_doesnotexist"); err == nil {
 			t.Fatal("DeleteServer of an unknown id succeeded")
+		}
+		// UpdateServer preserves ID, encrypts new credentials, and enforces ownership/uniqueness.
+		list, _ = s.ServersForUser(ctx, u.ID)
+		target := list[0]
+		updated, err := s.UpdateServer(ctx, u.ID, &Server{
+			ID:         target.ID,
+			Name:       "renamed",
+			URL:        "https://updated.example.com/mcp",
+			AuthType:   "bearer",
+			AuthToken:  "UPDATED-TOKEN",
+			TimeoutMS:  15000,
+			Headers:    map[string]string{"X-New": "2"},
+			ToolFilter: []string{"only_this"},
+		})
+		if err != nil {
+			t.Fatalf("UpdateServer: %v", err)
+		}
+		if updated.ID != target.ID || updated.Name != "renamed" || updated.URL != "https://updated.example.com/mcp" {
+			t.Fatalf("UpdateServer = %+v", updated)
+		}
+		// Wrong owner or unknown ID returns ErrNotFound.
+		if _, err := s.UpdateServer(ctx, v.ID, &Server{ID: target.ID, Name: "hijack", URL: "https://example.com/"}); err != ErrNotFound {
+			t.Fatalf("UpdateServer wrong owner = %v, want ErrNotFound", err)
+		}
+		// Colliding with another server's name returns ErrDuplicateServerName.
+		otherName := list[1].Name
+		if _, err := s.UpdateServer(ctx, u.ID, &Server{ID: target.ID, Name: otherName, URL: "https://example.com/"}); err != ErrDuplicateServerName {
+			t.Fatalf("UpdateServer duplicate name = %v, want ErrDuplicateServerName", err)
 		}
 	})
 
