@@ -37,6 +37,15 @@
 // demand, POST /admin/reload re-reads the config file and applies the
 // reloadable parts live, and GET /admin/status reports runtime state —
 // all three API-key authenticated.
+//
+// In cloud (tenant) mode, built by NewCloud and enabled with the
+// -cloud flag, the gateway serves many users from a SQLite store
+// (see internal/cloud): POST /mcp/{user}/{server} routes to that
+// user's server, authenticated by a tenant API key that must belong
+// to the user in the path. Admin and /metrics accept only the
+// operator key; /healthz and /readyz stay public. The tenant
+// registry refreshes from the store on POST /admin/tenants/reload
+// (localhost-only, shared secret) and on a 60s poll backstop.
 // API key values, backend credentials, and MCP session IDs
 // (Mcp-Session-Id) are never logged; logs carry only the key name and
 // backend name.
@@ -66,6 +75,7 @@ import (
 	"github.com/sunwen1983/mcpgate/internal/backend"
 	"github.com/sunwen1983/mcpgate/internal/breaker"
 	"github.com/sunwen1983/mcpgate/internal/cache"
+	"github.com/sunwen1983/mcpgate/internal/cloud"
 	"github.com/sunwen1983/mcpgate/internal/config"
 	"github.com/sunwen1983/mcpgate/internal/health"
 	"github.com/sunwen1983/mcpgate/internal/metrics"
@@ -103,7 +113,10 @@ type Gateway struct {
 	// write lock, while request handling snapshots them under the read
 	// lock so one request never mixes old and new settings. The
 	// backend client and cache store never change after startup, so
-	// their pointers are stable without the lock.
+	// their pointers are stable without the lock. In cloud mode mu
+	// also guards the tenant registry maps (tenantBackends,
+	// tenantFingerprints); a tenant refresh swaps clients under the
+	// write lock the same way a reload does.
 	mu         sync.RWMutex
 	cfg        *config.Config
 	configPath string
@@ -127,6 +140,19 @@ type Gateway struct {
 	// connection to push to, so HTTP clients learn the new list on
 	// their next tools/list.
 	onToolsChanged func()
+	// Cloud (tenant) mode: set only by NewCloud. Without it the
+	// gateway is exactly the OSS binary: YAML backends, YAML API
+	// keys, public /metrics. The store belongs to the caller (it
+	// opened it and closes it); the gateway never closes it.
+	cloudMode          bool
+	cloudStore         cloud.Store
+	operatorKey        string
+	tenantReloadSecret string
+	tenantPollInterval time.Duration
+	tenantStop         chan struct{}
+	tenantStopOnce     sync.Once
+	tenantBackends     map[tenantKey]*backendState
+	tenantFingerprints map[tenantKey]string
 	// redisClient is nil when Redis is not configured or was
 	// unreachable at startup; limiters then fall back to in-process.
 	redisClient *redis.Client
@@ -144,6 +170,12 @@ func New(cfg *config.Config, logger *slog.Logger, configPath string) (*Gateway, 
 }
 
 func newWithBackendFactory(cfg *config.Config, logger *slog.Logger, configPath string, factory func(config.Backend) (backend.Backend, error)) (*Gateway, error) {
+	return newGateway(cfg, logger, configPath, factory, nil)
+}
+
+// newGateway is the shared constructor. cloud is nil for the OSS
+// binary; NewCloud passes the store and options for tenant mode.
+func newGateway(cfg *config.Config, logger *slog.Logger, configPath string, factory func(config.Backend) (backend.Backend, error), cloud *cloudSetup) (*Gateway, error) {
 	g := &Gateway{
 		cfg:        cfg,
 		configPath: configPath,
@@ -154,6 +186,16 @@ func newWithBackendFactory(cfg *config.Config, logger *slog.Logger, configPath s
 		backends:   map[string]*backendState{},
 		logger:     logger,
 		newBackend: factory,
+	}
+	if cloud != nil {
+		g.cloudMode = true
+		g.cloudStore = cloud.store
+		g.operatorKey = cloud.opts.OperatorKey
+		g.tenantReloadSecret = cloud.opts.TenantReloadSecret
+		g.tenantPollInterval = cloud.opts.ReloadPollInterval
+		g.tenantBackends = map[tenantKey]*backendState{}
+		g.tenantFingerprints = map[tenantKey]string{}
+		g.tenantStop = make(chan struct{})
 	}
 	var verifier *auth.Verifier
 	if cfg.OIDC != nil {
@@ -183,25 +225,36 @@ func newWithBackendFactory(cfg *config.Config, logger *slog.Logger, configPath s
 			logger.Info("redis connected, distributed rate limiting and shared response cache enabled", "addr", cfg.Redis.Address())
 		}
 	}
-	for _, bcfg := range cfg.Backends {
-		be, err := factory(bcfg)
-		if err != nil {
-			g.Close()
-			return nil, fmt.Errorf("backend %s: %w", bcfg.Name, err)
+	if cloud != nil {
+		// Tenant mode serves backends and API keys from the
+		// store, never from the YAML config: a config that also
+		// names them is a mistake, so say so loudly instead of
+		// silently serving both.
+		if len(cfg.Backends) > 0 || len(cfg.APIKeys) > 0 {
+			logger.Warn("cloud mode: YAML backends and API keys are ignored, tenants come from the store",
+				"yaml_backends", len(cfg.Backends), "yaml_api_keys", len(cfg.APIKeys))
 		}
-		store := g.newCacheStore()
-		st := &backendState{
-			cfg:     bcfg,
-			backend: be,
-			breaker: breaker.New(bcfg.Breaker.FailureThreshold, time.Duration(bcfg.Breaker.Cooldown)),
-			cache:   store,
+	} else {
+		for _, bcfg := range cfg.Backends {
+			be, err := factory(bcfg)
+			if err != nil {
+				g.Close()
+				return nil, fmt.Errorf("backend %s: %w", bcfg.Name, err)
+			}
+			store := g.newCacheStore()
+			st := &backendState{
+				cfg:     bcfg,
+				backend: be,
+				breaker: breaker.New(bcfg.Breaker.FailureThreshold, time.Duration(bcfg.Breaker.Cooldown)),
+				cache:   store,
+			}
+			if bcfg.HealthCheck.Interval > 0 {
+				st.health = g.newHealthChecker(be, bcfg)
+				st.health.Start()
+			}
+			g.backends[bcfg.Name] = st
+			metrics.BreakerState.WithLabelValues(bcfg.Name).Set(0)
 		}
-		if bcfg.HealthCheck.Interval > 0 {
-			st.health = g.newHealthChecker(be, bcfg)
-			st.health.Start()
-		}
-		g.backends[bcfg.Name] = st
-		metrics.BreakerState.WithLabelValues(bcfg.Name).Set(0)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/mcp/", g.handleMCP)
@@ -211,10 +264,31 @@ func newWithBackendFactory(cfg *config.Config, logger *slog.Logger, configPath s
 	mux.HandleFunc("/admin/cache/invalidate/", g.handleCacheInvalidate)
 	mux.HandleFunc("/admin/reload", g.handleReload)
 	mux.HandleFunc("/admin/status", g.handleAdminStatus)
-	mux.Handle("/metrics", promhttp.Handler())
+	if cloud != nil {
+		// D6: in cloud mode /admin/* and /metrics accept only the
+		// operator key; tenant keys get 401. /healthz and /readyz
+		// stay public.
+		mux.HandleFunc("/admin/tenants/reload", g.handleTenantReload)
+		mux.Handle("/metrics", g.operatorOnly(promhttp.Handler()))
+	} else {
+		mux.Handle("/metrics", promhttp.Handler())
+	}
 	// CORS runs before routing so preflights are answered here, ahead of
 	// auth and the POST-only MCP handler.
 	g.handler = corsMiddleware(mux)
+	if cloud != nil {
+		// Load the tenant registry at startup so a restart serves
+		// existing tenants without a poke. A load failure is
+		// logged, not fatal: the poll backstop retries.
+		if n, err := g.refreshTenants(context.Background()); err != nil {
+			logger.Warn("initial tenant load failed", "error", err)
+		} else {
+			logger.Info("tenants loaded", "tenant_backends", n)
+		}
+		if cloud.opts.ReloadPollInterval >= 0 {
+			go g.tenantPollLoop()
+		}
+	}
 	return g, nil
 }
 
@@ -292,13 +366,31 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.handler.ServeHTTP(w, r)
 }
 
-// Close shuts down all backends and stops their health probers.
+// Close shuts down all backends and stops their health probers. In
+// cloud mode it also stops the tenant poll loop and closes the
+// tenant backend clients. The cloud store belongs to the caller and
+// is never closed here.
 func (g *Gateway) Close() {
 	for _, st := range g.backends {
 		if st.health != nil {
 			st.health.Stop()
 		}
 		_ = st.backend.Close()
+	}
+	if g.cloudMode {
+		g.tenantStopOnce.Do(func() { close(g.tenantStop) })
+		g.mu.RLock()
+		tenants := make([]*backendState, 0, len(g.tenantBackends))
+		for _, st := range g.tenantBackends {
+			tenants = append(tenants, st)
+		}
+		g.mu.RUnlock()
+		for _, st := range tenants {
+			if st.health != nil {
+				st.health.Stop()
+			}
+			_ = st.backend.Close()
+		}
 	}
 	if g.redisClient != nil {
 		_ = g.redisClient.Close()
@@ -411,6 +503,43 @@ func (g *Gateway) handleReady(w http.ResponseWriter, r *http.Request) {
 	// config reload may recreate either object mid-handler.
 	g.mu.RLock()
 	defer g.mu.RUnlock()
+	if g.cloudMode {
+		// Aggregate view: readiness is "some tenant backend can
+		// serve". Per-tenant names are not enumerated on a public
+		// endpoint, and with zero tenants the gateway is degraded
+		// (503), matching OSS semantics (fly checks /healthz, not
+		// /readyz).
+		ready := false
+		for _, st := range g.tenantBackends {
+			s := st.breaker.State()
+			healthy := "disabled"
+			if st.health != nil {
+				healthy = "healthy"
+				if !st.health.Healthy() {
+					healthy = "unhealthy"
+				}
+			}
+			if s != breaker.Open && healthy != "unhealthy" {
+				ready = true
+			}
+		}
+		status := "ready"
+		code := http.StatusOK
+		if !ready {
+			status = "degraded"
+			code = http.StatusServiceUnavailable
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":          status,
+			"backends":        map[string]string{},
+			"health":          map[string]string{},
+			"endpoints":       map[string]map[string]string{},
+			"tenant_backends": len(g.tenantBackends),
+		})
+		return
+	}
 	states := make(map[string]string, len(g.backends))
 	healthStates := make(map[string]string, len(g.backends))
 	endpoints := make(map[string]map[string]string, len(g.backends))
@@ -463,8 +592,11 @@ func (g *Gateway) handleReady(w http.ResponseWriter, r *http.Request) {
 //	POST /admin/cache/invalidate            — every backend's cache
 //	POST /admin/cache/invalidate/{backend}  — one backend's cache
 //
-// Answers 200 with {"status":"ok","backends":[...],"cleared":N}; an unknown
-// backend name gets 404. Cache invalidation is an operator action, so it is
+// In cloud mode only the operator key may call it, and the single
+// target is addressed as {user}/{server} (a bare server name is
+// ambiguous across tenants). Answers 200 with
+// {"status":"ok","backends":[...],"cleared":N}; an unknown backend
+// name gets 404. Cache invalidation is an operator action, so it is
 // not rate-limited. API key values are never logged.
 func (g *Gateway) handleCacheInvalidate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -477,19 +609,54 @@ func (g *Gateway) handleCacheInvalidate(w http.ResponseWriter, r *http.Request) 
 	// under the read lock; the clears themselves run outside it,
 	// because a Redis-backed clear is a network call and must not
 	// stall reloads.
-	g.mu.RLock()
-	authn := g.auth
-	g.mu.RUnlock()
-	apiKey, ok := authn.Authenticate(r)
-	if !ok {
-		http.Error(w, "missing or invalid API key", http.StatusUnauthorized)
-		return
+	var keyName string
+	if g.cloudMode {
+		if !g.authenticateOperator(r) {
+			http.Error(w, "missing or invalid operator key", http.StatusUnauthorized)
+			return
+		}
+		keyName = "operator"
+	} else {
+		g.mu.RLock()
+		authn := g.auth
+		g.mu.RUnlock()
+		apiKey, ok := authn.Authenticate(r)
+		if !ok {
+			http.Error(w, "missing or invalid API key", http.StatusUnauthorized)
+			return
+		}
+		keyName = apiKey.Name
 	}
 	g.mu.RLock()
 	name := strings.TrimPrefix(
 		strings.TrimPrefix(r.URL.Path, "/admin/cache/invalidate"), "/")
 	var targets map[string]cache.Store
-	if name == "" {
+	if g.cloudMode {
+		if name == "" {
+			targets = make(map[string]cache.Store, len(g.tenantBackends))
+			for k, st := range g.tenantBackends {
+				targets[k.userID+"/"+k.server] = st.cache
+			}
+		} else {
+			userID, serverName, ok := parseTenantPath(name)
+			if !ok {
+				g.mu.RUnlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"unknown backend"}` + "\n"))
+				return
+			}
+			st, ok := g.tenantBackends[tenantKey{userID: userID, server: serverName}]
+			if !ok {
+				g.mu.RUnlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"unknown backend"}` + "\n"))
+				return
+			}
+			targets = map[string]cache.Store{name: st.cache}
+		}
+	} else if name == "" {
 		targets = make(map[string]cache.Store, len(g.backends))
 		for n, st := range g.backends {
 			targets[n] = st.cache
@@ -514,7 +681,7 @@ func (g *Gateway) handleCacheInvalidate(w http.ResponseWriter, r *http.Request) 
 	}
 	sort.Strings(names)
 	g.logger.Info("cache invalidated",
-		"api_key", apiKey.Name, "backends", names, "cleared", cleared)
+		"api_key", keyName, "backends", names, "cleared", cleared)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"status":   "ok",
@@ -828,26 +995,83 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	backendName := strings.TrimPrefix(r.URL.Path, "/mcp/")
-	if backendName == "" || strings.Contains(backendName, "/") {
+	if backendName == "" {
 		writeRPCError(w, http.StatusNotFound, nil, -32601, "unknown backend")
 		return
 	}
 
-	// Snapshot the authenticator, config, and backend state once: the
-	// whole request is judged against this one consistent view, even
-	// if a config reload lands mid-request. The observable rejection
-	// order is unchanged: 401, then 429, then 404 for an unknown
-	// backend.
-	authn, cfg, snap, backendOK := g.snapshot(backendName)
+	// Cloud mode resolves /mcp/{user}/{server} against the tenant
+	// store: 401 for an unknown or revoked key, then 404 for an
+	// unknown user/server, then 403 when the key belongs to another
+	// user, then the shared 429 rate limit below. The lookup
+	// precedes the owner check (spec §7: 404 for unknown users), so
+	// a key for user A probing user B's server gets 404 when B has
+	// no such server and 403 when B does. The rest of the flow sees
+	// backendName as the server name only, so metric labels and
+	// cache keys never carry a user id (spec D3); the log line keeps
+	// an explicit tenant field instead.
+	var cfg *config.Config
+	var snap backendSnapshot
+	var backendOK bool
+	var apiKey config.APIKey
+	if g.cloudMode {
+		userID, serverName, ok := parseTenantPath(backendName)
+		if !ok {
+			writeRPCError(w, http.StatusNotFound, nil, -32601, "unknown backend")
+			return
+		}
+		ckey, ok := g.authenticateCloudKey(r)
+		if !ok {
+			log.Info("request rejected", "reason", "unauthorized", "backend", serverName, "tenant", userID)
+			writeRPCError(w, http.StatusUnauthorized, nil, -32001, "missing or invalid API key")
+			return
+		}
+		snap, backendOK = g.snapshotTenant(userID, serverName)
+		if !backendOK {
+			log.Info("request rejected", "reason", "unknown_backend", "backend", serverName, "tenant", userID)
+			writeRPCError(w, http.StatusNotFound, nil, -32601, "unknown backend: "+serverName)
+			return
+		}
+		if ckey.UserID != userID {
+			log.Info("request rejected", "reason", "wrong_tenant", "backend", serverName, "tenant", userID)
+			writeRPCError(w, http.StatusForbidden, nil, -32001, "API key does not belong to this user")
+			return
+		}
+		// TouchKey after auth + owner check; a failure is logged,
+		// not fatal — the request proceeds on its resolved key.
+		if err := g.cloudStore.TouchKey(r.Context(), ckey.ID, time.Now()); err != nil {
+			log.Warn("touch key failed", "error", err)
+		}
+		apiKey = cloudAPIKeyToConfig(ckey)
+		g.mu.RLock()
+		cfg = g.cfg
+		g.mu.RUnlock()
+		backendName = serverName
+		log = log.With("api_key", apiKey.Name, "backend", backendName, "tenant", userID)
+	} else {
+		if strings.Contains(backendName, "/") {
+			writeRPCError(w, http.StatusNotFound, nil, -32601, "unknown backend")
+			return
+		}
 
-	// 1. Authenticate.
-	apiKey, ok := authn.Authenticate(r)
-	if !ok {
-		log.Info("request rejected", "reason", "unauthorized", "backend", backendName)
-		writeRPCError(w, http.StatusUnauthorized, nil, -32001, "missing or invalid API key")
-		return
+		// Snapshot the authenticator, config, and backend state once:
+		// the whole request is judged against this one consistent
+		// view, even if a config reload lands mid-request. The
+		// observable rejection order is unchanged: 401, then 429,
+		// then 404 for an unknown backend.
+		var authn *auth.Authenticator
+		authn, cfg, snap, backendOK = g.snapshot(backendName)
+
+		// 1. Authenticate.
+		var ok bool
+		apiKey, ok = authn.Authenticate(r)
+		if !ok {
+			log.Info("request rejected", "reason", "unauthorized", "backend", backendName)
+			writeRPCError(w, http.StatusUnauthorized, nil, -32001, "missing or invalid API key")
+			return
+		}
+		log = log.With("api_key", apiKey.Name, "backend", backendName)
 	}
-	log = log.With("api_key", apiKey.Name, "backend", backendName)
 
 	// 2. Rate limit.
 	if !g.limiterFor(cfg, apiKey).Allow(apiKey.Name) {

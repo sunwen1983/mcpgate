@@ -115,6 +115,11 @@ type Store interface {
 
 	CreateServer(ctx context.Context, userID string, srv *Server) (*Server, error)
 	ServersForUser(ctx context.Context, userID string) ([]*Server, error)
+	// AllServers returns every registered server across all users,
+	// with credentials decrypted. The gateway's tenant refresh uses
+	// it to rebuild the per-tenant registry; the control plane does
+	// not need it.
+	AllServers(ctx context.Context) ([]*Server, error)
 	DeleteServer(ctx context.Context, userID, serverID string) error
 
 	// RecordUsage adds one flush batch to usage_daily (upsert keyed

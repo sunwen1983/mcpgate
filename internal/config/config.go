@@ -462,8 +462,41 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// LoadCloud reads the YAML configuration at path for tenant mode.
+// Like Load, but api_keys and backends are optional: in cloud mode
+// both come from the SQLite store, not the file. Everything else
+// (listen, TLS, rate limits, Redis) is validated the same way, so a
+// typo in a security-relevant setting is still an error.
+func LoadCloud(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+	cfg := Default()
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(cfg); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if err := cfg.ValidateCloud(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
 // Validate checks the configuration for contradictions and missing fields.
 func (c *Config) Validate() error {
+	return c.validate(true, true)
+}
+
+// ValidateCloud checks the configuration for cloud (tenant) mode:
+// the same as Validate, except api_keys and backends may be empty —
+// in cloud mode both come from the SQLite store.
+func (c *Config) ValidateCloud() error {
+	return c.validate(false, false)
+}
+
+func (c *Config) validate(requireKeys, requireBackends bool) error {
 	if c.Listen == "" {
 		return fmt.Errorf("listen must not be empty")
 	}
@@ -472,7 +505,7 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("tls: %w", err)
 		}
 	}
-	if len(c.APIKeys) == 0 {
+	if requireKeys && len(c.APIKeys) == 0 {
 		return fmt.Errorf("at least one api_key is required")
 	}
 	seenKeys := map[string]bool{}
@@ -525,7 +558,7 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("oauth: %w", err)
 		}
 	}
-	if len(c.Backends) == 0 {
+	if requireBackends && len(c.Backends) == 0 {
 		return fmt.Errorf("at least one backend is required")
 	}
 	seenBackends := map[string]bool{}

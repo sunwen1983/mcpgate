@@ -32,6 +32,21 @@ func New(keys []config.APIKey, oidc *Verifier, oauth *Introspector) *Authenticat
 	return &Authenticator{keys: keys, oidc: oidc, oauth: oauth}
 }
 
+// ExtractAPIKey returns the client credential from the request: the
+// X-API-Key header, or a Bearer token. It returns "" when neither is
+// present. Callers that need a different credential kind (e.g. the
+// cloud operator key, which is compared, never looked up) use this to
+// get the presented value.
+func ExtractAPIKey(r *http.Request) string {
+	if key := r.Header.Get("X-API-Key"); key != "" {
+		return key
+	}
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		return strings.TrimPrefix(auth, "Bearer ")
+	}
+	return ""
+}
+
 // Authenticate extracts the client credential and returns the matching
 // identity. API keys come from the X-API-Key header or a Bearer token and
 // are compared in constant time. When OIDC is configured, a Bearer token

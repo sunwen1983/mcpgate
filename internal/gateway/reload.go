@@ -511,10 +511,23 @@ func (g *Gateway) handleReload(w http.ResponseWriter, r *http.Request) {
 	g.mu.RLock()
 	authn := g.auth
 	g.mu.RUnlock()
-	apiKey, ok := authn.Authenticate(r)
-	if !ok {
-		http.Error(w, "missing or invalid API key", http.StatusUnauthorized)
-		return
+	var keyName string
+	if g.cloudMode {
+		// D6: in cloud mode only the operator key may reload the
+		// YAML config (which the tenant registry does not use);
+		// tenant keys get 401.
+		if !g.authenticateOperator(r) {
+			http.Error(w, "missing or invalid operator key", http.StatusUnauthorized)
+			return
+		}
+		keyName = "operator"
+	} else {
+		apiKey, ok := authn.Authenticate(r)
+		if !ok {
+			http.Error(w, "missing or invalid API key", http.StatusUnauthorized)
+			return
+		}
+		keyName = apiKey.Name
 	}
 	reloaded, requiresRestart, err := g.ReloadFromFile()
 	if err != nil {
@@ -524,7 +537,7 @@ func (g *Gateway) handleReload(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"error":"config reload is unavailable: gateway was not started from a config file"}` + "\n"))
 			return
 		}
-		g.logger.Info("config reload rejected", "api_key", apiKey.Name, "error", err)
+		g.logger.Info("config reload rejected", "api_key", keyName, "error", err)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -532,7 +545,7 @@ func (g *Gateway) handleReload(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	g.logger.Info("config reloaded", "api_key", apiKey.Name,
+	g.logger.Info("config reloaded", "api_key", keyName,
 		"reloaded", reloaded, "requires_restart", requiresRestart)
 	g.mu.RLock()
 	loadedAt := g.loadedAt
@@ -558,6 +571,49 @@ func (g *Gateway) handleReload(w http.ResponseWriter, r *http.Request) {
 func (g *Gateway) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if g.cloudMode {
+		// D6: operator only. Tenant backends are reported as
+		// user/server entries plus counts; the YAML key list is
+		// empty because cloud mode has no YAML API keys.
+		if !g.authenticateOperator(r) {
+			http.Error(w, "missing or invalid operator key", http.StatusUnauthorized)
+			return
+		}
+		g.mu.RLock()
+		defer g.mu.RUnlock()
+		tenants := map[string]bool{}
+		backends := make([]map[string]any, 0, len(g.tenantBackends))
+		for k, st := range g.tenantBackends {
+			tenants[k.userID] = true
+			healthState := "disabled"
+			if st.health != nil {
+				healthState = "healthy"
+				if !st.health.Healthy() {
+					healthState = "unhealthy"
+				}
+			}
+			backends = append(backends, map[string]any{
+				"name":      k.userID + "/" + k.server,
+				"transport": st.cfg.Transport,
+				"breaker":   st.breaker.State().String(),
+				"health":    healthState,
+			})
+		}
+		sort.Slice(backends, func(i, j int) bool {
+			return backends[i]["name"].(string) < backends[j]["name"].(string)
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":          "ok",
+			"uptime_seconds":  int64(time.Since(g.startedAt).Seconds()),
+			"loaded_at":       g.loadedAt.Format(time.RFC3339),
+			"api_keys":        []string{},
+			"tenants":         len(tenants),
+			"tenant_backends": len(backends),
+			"backends":        backends,
+		})
 		return
 	}
 	g.mu.RLock()

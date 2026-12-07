@@ -253,6 +253,34 @@ func (m *MemStore) ServersForUser(ctx context.Context, userID string) ([]*Server
 	return out, nil
 }
 
+// AllServers returns every registered server across all users, with
+// credentials decrypted.
+func (m *MemStore) AllServers(ctx context.Context) ([]*Server, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []*Server
+	for _, s := range m.servers {
+		d := cloneServer(s)
+		token, err := Decrypt(m.encKey, []byte(s.AuthToken))
+		if err != nil {
+			return nil, err
+		}
+		d.AuthToken = string(token)
+		user, err := Decrypt(m.encKey, []byte(s.AuthUser))
+		if err != nil {
+			return nil, err
+		}
+		d.AuthUser = string(user)
+		pass, err := Decrypt(m.encKey, []byte(s.AuthPass))
+		if err != nil {
+			return nil, err
+		}
+		d.AuthPass = string(pass)
+		out = append(out, d)
+	}
+	return out, nil
+}
+
 func (m *MemStore) DeleteServer(ctx context.Context, userID, serverID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

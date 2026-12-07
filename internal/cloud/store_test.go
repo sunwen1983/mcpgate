@@ -201,6 +201,48 @@ func runStoreSuite(t *testing.T, open func(t *testing.T) Store) {
 		}
 	})
 
+	t.Run("all servers", func(t *testing.T) {
+		s := open(t)
+		all, err := s.AllServers(ctx)
+		if err != nil {
+			t.Fatalf("AllServers: %v", err)
+		}
+		if len(all) != 0 {
+			t.Fatalf("AllServers on an empty store = %d servers, want 0", len(all))
+		}
+		u, _ := s.CreateUser(ctx, 1001, "alluser", "")
+		v, _ := s.CreateUser(ctx, 1002, "alluser2", "")
+		if _, err := s.CreateServer(ctx, u.ID, &Server{Name: "github", URL: "https://a.example.com/", AuthType: "bearer", AuthToken: "TOKEN-A"}); err != nil {
+			t.Fatalf("CreateServer: %v", err)
+		}
+		if _, err := s.CreateServer(ctx, u.ID, &Server{Name: "docs", URL: "https://b.example.com/"}); err != nil {
+			t.Fatalf("CreateServer: %v", err)
+		}
+		if _, err := s.CreateServer(ctx, v.ID, &Server{Name: "github", URL: "https://c.example.com/"}); err != nil {
+			t.Fatalf("CreateServer: %v", err)
+		}
+		all, err = s.AllServers(ctx)
+		if err != nil {
+			t.Fatalf("AllServers: %v", err)
+		}
+		if len(all) != 3 {
+			t.Fatalf("AllServers = %d servers, want 3", len(all))
+		}
+		seen := map[string]string{}
+		for _, srv := range all {
+			seen[srv.UserID+"/"+srv.Name] = srv.AuthToken
+		}
+		if seen[u.ID+"/github"] != "TOKEN-A" {
+			t.Fatal("AllServers did not return the first user's server with its credential decrypted")
+		}
+		if _, ok := seen[u.ID+"/docs"]; !ok {
+			t.Fatal("AllServers missed the first user's second server")
+		}
+		if _, ok := seen[v.ID+"/github"]; !ok {
+			t.Fatal("AllServers missed the second user's server")
+		}
+	})
+
 	t.Run("usage and quota", func(t *testing.T) {
 		s := open(t)
 		u, _ := s.CreateUser(ctx, 999, "usageuser", "")
