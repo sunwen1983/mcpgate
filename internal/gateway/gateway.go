@@ -37,8 +37,9 @@
 // demand, POST /admin/reload re-reads the config file and applies the
 // reloadable parts live, and GET /admin/status reports runtime state —
 // all three API-key authenticated.
-// API key values and backend credentials are never logged; logs carry only
-// the key name and backend name.
+// API key values, backend credentials, and MCP session IDs
+// (Mcp-Session-Id) are never logged; logs carry only the key name and
+// backend name.
 package gateway
 
 import (
@@ -556,6 +557,29 @@ func writeSSEData(w http.ResponseWriter, data []byte) {
 	_, _ = w.Write([]byte("\n"))
 }
 
+// sessionHeader is the Streamable HTTP session header (MCP spec).
+const sessionHeader = "Mcp-Session-Id"
+
+// maxSessionIDBytes caps an accepted client session ID. Real IDs are
+// UUID-sized; a longer header is treated as absent so an abusive
+// client cannot bloat the pool's pin table keys.
+const maxSessionIDBytes = 256
+
+// relaySessionID sets the client-facing Mcp-Session-Id header when
+// sticky sessions are on: the backend's session ID when it sent one
+// (it may have issued or rotated it), else the request's, else none.
+// It must run before the response header is written.
+func relaySessionID(w http.ResponseWriter, sticky bool, fromBackend, fromRequest string) {
+	if !sticky {
+		return
+	}
+	if fromBackend != "" {
+		w.Header().Set(sessionHeader, fromBackend)
+	} else if fromRequest != "" {
+		w.Header().Set(sessionHeader, fromRequest)
+	}
+}
+
 // writeResponse writes one JSON-RPC response, already encoded. When
 // sse is true the response goes out as a single SSE data event
 // (Content-Type: text/event-stream); otherwise as plain JSON.
@@ -840,6 +864,20 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Session affinity: with sticky sessions on, the client's
+	// Mcp-Session-Id rides the request context to the backend (the
+	// pool pins on it, the HTTP client forwards it). Set once here,
+	// it covers Call, serveStream, and forwardNotification alike.
+	// Off, nothing is read or relayed: today's behavior exactly.
+	sticky := snap.cfg.StickySessions
+	var sessionID string
+	if sticky {
+		if id := r.Header.Get(sessionHeader); id != "" && len(id) <= maxSessionIDBytes {
+			sessionID = id
+			r = r.WithContext(backend.ContextWithSessionID(r.Context(), id))
+		}
+	}
+
 	body, err := io.ReadAll(io.LimitReader(r.Body, 10<<20))
 	if err != nil {
 		writeRPCError(w, http.StatusBadRequest, nil, -32700, "failed to read request body")
@@ -857,6 +895,7 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 		// rate limiting, and the breaker check; failures are logged and
 		// counted, never surfaced to the client.
 		g.forwardNotification(r.Context(), log, snap, backendName, req)
+		relaySessionID(w, sticky, "", sessionID)
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
@@ -972,6 +1011,9 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 					writeRPCError(w, http.StatusInternalServerError, id, -32603, "internal error")
 					return
 				}
+				// Only the request's session is known on a hit: the
+				// cache stores the payload, never a session ID.
+				relaySessionID(w, sticky, "", sessionID)
 				writeResponse(w, encoded, sse, "HIT")
 				return
 			}
@@ -1052,6 +1094,7 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 	if ttl > 0 {
 		cacheStatus = "MISS"
 	}
+	relaySessionID(w, sticky, resp.SessionID, sessionID)
 	writeResponse(w, encoded, sse, cacheStatus)
 }
 
@@ -1106,6 +1149,11 @@ func (g *Gateway) serveStream(w http.ResponseWriter, r *http.Request, log *slog.
 		writeRPCError(w, http.StatusInternalServerError, id, -32603, "streaming not supported by this server")
 		return
 	}
+	var backendSessionID string
+	if ss, ok := stream.(interface{ SessionID() string }); ok {
+		backendSessionID = ss.SessionID()
+	}
+	relaySessionID(w, snap.cfg.StickySessions, backendSessionID, backend.SessionIDFromContext(r.Context()))
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no") // don't let proxies buffer the stream

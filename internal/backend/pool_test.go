@@ -12,18 +12,26 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sunwen1983/mcpgate/internal/config"
 )
 
 // poolTestServer is a fake MCP endpoint over Streamable HTTP. It
 // answers every request with {"server": id} and counts calls; when
 // failing is set it answers 500 instead, which the httpBackend treats
-// as a transport failure.
+// as a transport failure. It records the Mcp-Session-Id of every
+// request, and answers with respSession as its Mcp-Session-Id when
+// set.
 type poolTestServer struct {
 	srv     *httptest.Server
 	id      string
 	calls   atomic.Int32
 	failing atomic.Bool
+
+	respSession atomic.Pointer[string]
+	notifs      atomic.Int32
+	mu          sync.Mutex
+	sessions    []string
 }
 
 func newPoolTestServer(t *testing.T, id string) *poolTestServer {
@@ -31,13 +39,22 @@ func newPoolTestServer(t *testing.T, id string) *poolTestServer {
 	s := &poolTestServer{id: id}
 	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.calls.Add(1)
+		s.mu.Lock()
+		s.sessions = append(s.sessions, r.Header.Get("Mcp-Session-Id"))
+		s.mu.Unlock()
 		var req Request
 		body, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(body, &req)
+		if req.ID == nil {
+			s.notifs.Add(1)
+		}
 		if s.failing.Load() {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"error":"boom"}`))
 			return
+		}
+		if sid := s.respSession.Load(); sid != nil {
+			w.Header().Set("Mcp-Session-Id", *sid)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(Response{
@@ -51,7 +68,19 @@ func newPoolTestServer(t *testing.T, id string) *poolTestServer {
 
 func (s *poolTestServer) URL() string    { return s.srv.URL }
 func (s *poolTestServer) Calls() int     { return int(s.calls.Load()) }
+func (s *poolTestServer) Notifs() int    { return int(s.notifs.Load()) }
 func (s *poolTestServer) setFail(f bool) { s.failing.Store(f) }
+
+// setRespSession makes the server answer with this Mcp-Session-Id.
+func (s *poolTestServer) setRespSession(id string) { s.respSession.Store(&id) }
+
+// Sessions returns the Mcp-Session-Id each request carried ("" when
+// absent), in arrival order.
+func (s *poolTestServer) Sessions() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.sessions...)
+}
 
 func poolConfig(urls ...string) config.Backend {
 	return config.Backend{
@@ -634,5 +663,554 @@ func TestPoolEndpointsStatus(t *testing.T) {
 	}
 	if got := downByURL(); got[a.URL()] || got[b.URL()] {
 		t.Errorf("status after recovery = %v, want both up", got)
+	}
+}
+
+// gatherMetric reads a Counter or Gauge value by Prometheus name and
+// label set from the default gatherer (0 when not yet emitted).
+func gatherMetric(t *testing.T, name string, labels map[string]string) float64 {
+	t.Helper()
+	fams, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, fam := range fams {
+		if fam.GetName() != name {
+			continue
+		}
+		for _, m := range fam.GetMetric() {
+			match := true
+			for k, want := range labels {
+				found := false
+				for _, lp := range m.GetLabel() {
+					if lp.GetName() == k && lp.GetValue() == want {
+						found = true
+						break
+					}
+				}
+				if !found {
+					match = false
+					break
+				}
+			}
+			if !match {
+				continue
+			}
+			if c := m.GetCounter(); c != nil {
+				return c.GetValue()
+			}
+			if g := m.GetGauge(); g != nil {
+				return g.GetValue()
+			}
+		}
+	}
+	return 0
+}
+
+func stickyPinCount(t *testing.T, backend, result string) float64 {
+	t.Helper()
+	return gatherMetric(t, "mcpgate_sticky_pin_total", map[string]string{"backend": backend, "result": result})
+}
+
+func stickyPinsGauge(t *testing.T, backend string) float64 {
+	t.Helper()
+	return gatherMetric(t, "mcpgate_sticky_pins", map[string]string{"backend": backend})
+}
+
+// stickyPoolConfig builds a pool config with sticky_sessions enabled,
+// a unique backend name (so Prometheus assertions are isolated per
+// test), and the given TTL (0 = default 30m).
+func stickyPoolConfig(name string, ttl time.Duration, urls ...string) config.Backend {
+	cfg := poolConfig(urls...)
+	cfg.Name = name
+	cfg.StickySessions = true
+	cfg.StickySessionTTL = config.Duration(ttl)
+	return cfg
+}
+
+// callServerWithSession issues one tools/list call carrying sessionID
+// in ctx (or no session when empty) and returns which endpoint answered.
+func callServerWithSession(t *testing.T, b Backend, sessionID string) (string, error) {
+	t.Helper()
+	ctx := context.Background()
+	if sessionID != "" {
+		ctx = ContextWithSessionID(ctx, sessionID)
+	}
+	resp, err := b.Call(ctx, &Request{JSONRPC: "2.0", ID: 1, Method: "tools/list"})
+	if err != nil {
+		return "", err
+	}
+	server, _ := resp.Result["server"].(string)
+	return server, nil
+}
+
+func TestPoolStickySameSessionPinsOneEndpoint(t *testing.T) {
+	a := newPoolTestServer(t, "a")
+	b := newPoolTestServer(t, "b")
+	const name = "sticky-same-session"
+	p := mustPoolCfg(t, stickyPoolConfig(name, time.Minute, a.URL(), b.URL()), 3, time.Hour)
+	defer p.Close()
+
+	for i := 0; i < 20; i++ {
+		got, err := callServerWithSession(t, p, "s1")
+		if err != nil {
+			t.Fatalf("Call %d: %v", i, err)
+		}
+		if got != "a" {
+			t.Fatalf("Call %d served by %q, want a", i, got)
+		}
+	}
+	if a.Calls() != 20 || b.Calls() != 0 {
+		t.Errorf("calls = a:%d b:%d, want a:20 b:0", a.Calls(), b.Calls())
+	}
+	seen := a.Sessions()
+	if len(seen) != 20 {
+		t.Fatalf("a recorded %d sessions, want 20", len(seen))
+	}
+	for i, sid := range seen {
+		if sid != "s1" {
+			t.Errorf("a request %d Mcp-Session-Id = %q, want s1", i, sid)
+		}
+	}
+	if got := stickyPinCount(t, name, "miss"); got != 1 {
+		t.Errorf("miss metric = %v, want 1", got)
+	}
+	if got := stickyPinCount(t, name, "hit"); got != 19 {
+		t.Errorf("hit metric = %v, want 19", got)
+	}
+	if got := stickyPinCount(t, name, "reroute"); got != 0 {
+		t.Errorf("reroute metric = %v, want 0", got)
+	}
+	if got := stickyPinsGauge(t, name); got != 1 {
+		t.Errorf("pins gauge = %v, want 1", got)
+	}
+}
+
+func TestPoolStickySpreadsDifferentSessions(t *testing.T) {
+	a := newPoolTestServer(t, "a")
+	b := newPoolTestServer(t, "b")
+	const name = "sticky-spread"
+	p := mustPoolCfg(t, stickyPoolConfig(name, time.Minute, a.URL(), b.URL()), 3, time.Hour)
+	defer p.Close()
+
+	sessions := []string{"s1", "s2", "s3", "s4"}
+	wantFirst := []string{"a", "b", "a", "b"}
+	for i, sid := range sessions {
+		got, err := callServerWithSession(t, p, sid)
+		if err != nil {
+			t.Fatalf("first Call(%s): %v", sid, err)
+		}
+		if got != wantFirst[i] {
+			t.Errorf("first Call(%s) served by %q, want %q", sid, got, wantFirst[i])
+		}
+	}
+	// Repeat every session: each stays on its pinned endpoint.
+	for i, sid := range sessions {
+		got, err := callServerWithSession(t, p, sid)
+		if err != nil {
+			t.Fatalf("second Call(%s): %v", sid, err)
+		}
+		if got != wantFirst[i] {
+			t.Errorf("second Call(%s) served by %q, want %q", sid, got, wantFirst[i])
+		}
+	}
+	if a.Calls() != 4 || b.Calls() != 4 {
+		t.Errorf("calls = a:%d b:%d, want a:4 b:4", a.Calls(), b.Calls())
+	}
+	if got := stickyPinsGauge(t, name); got != 4 {
+		t.Errorf("pins gauge = %v, want 4", got)
+	}
+}
+
+func TestPoolStickyWeightedFirstSight(t *testing.T) {
+	a := newPoolTestServer(t, "a")
+	b := newPoolTestServer(t, "b")
+	cfg := weightedPoolConfig(config.StrategyWeightedRoundRobin, []int{2, 1}, a.URL(), b.URL())
+	cfg.Name = "sticky-weighted"
+	cfg.StickySessions = true
+	p := mustPoolCfg(t, cfg, 3, time.Hour)
+	defer p.Close()
+
+	// Twelve distinct sessions follow the smooth 2:1 weighted ratio:
+	// 8 on a, 4 on b. Calling each a second time keeps its pin.
+	first := make([]string, 12)
+	for i := 0; i < 12; i++ {
+		sid := fmt.Sprintf("sess-%d", i)
+		got, err := callServerWithSession(t, p, sid)
+		if err != nil {
+			t.Fatalf("first Call(%s): %v", sid, err)
+		}
+		first[i] = got
+	}
+	if a.Calls() != 8 || b.Calls() != 4 {
+		t.Errorf("first-sight calls = a:%d b:%d, want a:8 b:4", a.Calls(), b.Calls())
+	}
+	for i := 0; i < 12; i++ {
+		sid := fmt.Sprintf("sess-%d", i)
+		got, err := callServerWithSession(t, p, sid)
+		if err != nil {
+			t.Fatalf("second Call(%s): %v", sid, err)
+		}
+		if got != first[i] {
+			t.Errorf("second Call(%s) served by %q, want %q", sid, got, first[i])
+		}
+	}
+	if a.Calls() != 16 || b.Calls() != 8 {
+		t.Errorf("total calls = a:%d b:%d, want a:16 b:8", a.Calls(), b.Calls())
+	}
+}
+
+func TestPoolStickyTTLExpiry(t *testing.T) {
+	a := newPoolTestServer(t, "a")
+	b := newPoolTestServer(t, "b")
+	const name = "sticky-ttl-expiry"
+	p := mustPoolCfg(t, stickyPoolConfig(name, 50*time.Millisecond, a.URL(), b.URL()), 3, time.Hour)
+	defer p.Close()
+
+	s1, err := callServerWithSession(t, p, "s1")
+	if err != nil {
+		t.Fatalf("Call 1: %v", err)
+	}
+	s2, err := callServerWithSession(t, p, "s1")
+	if err != nil {
+		t.Fatalf("Call 2: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	s3, err := callServerWithSession(t, p, "s1")
+	if err != nil {
+		t.Fatalf("Call 3: %v", err)
+	}
+	got := []string{s1, s2, s3}
+	want := []string{"a", "a", "b"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("call %d served by %q, want %q (sequence %v)", i, got[i], want[i], got)
+		}
+	}
+	// Call 1 missed (pinned to a), Call 2 hit, Call 3 lazily expired
+	// the old pin and missed again (re-pinned to b).
+	if got := stickyPinCount(t, name, "miss"); got != 2 {
+		t.Errorf("miss metric = %v, want 2", got)
+	}
+	if got := stickyPinCount(t, name, "hit"); got != 1 {
+		t.Errorf("hit metric = %v, want 1", got)
+	}
+	if got := stickyPinsGauge(t, name); got != 1 {
+		t.Errorf("pins gauge = %v, want 1", got)
+	}
+}
+
+func TestPoolStickySlidingTTL(t *testing.T) {
+	a := newPoolTestServer(t, "a")
+	b := newPoolTestServer(t, "b")
+	const name = "sticky-sliding-ttl"
+	p := mustPoolCfg(t, stickyPoolConfig(name, 200*time.Millisecond, a.URL(), b.URL()), 3, time.Hour)
+	defer p.Close()
+
+	if got, err := callServerWithSession(t, p, "s1"); err != nil || got != "a" {
+		t.Fatalf("Call 1: server=%q err=%v, want a", got, err)
+	}
+	time.Sleep(120 * time.Millisecond)
+	if got, err := callServerWithSession(t, p, "s1"); err != nil || got != "a" {
+		t.Fatalf("Call 2 (refreshes pin): server=%q err=%v, want a", got, err)
+	}
+	// Total elapsed since Call 1 is now ~240ms (> 200ms), but only
+	// 120ms since Call 2 refreshed the sliding TTL, so the pin is
+	// still live.
+	time.Sleep(120 * time.Millisecond)
+	if got, err := callServerWithSession(t, p, "s1"); err != nil || got != "a" {
+		t.Fatalf("Call 3 (still within refreshed TTL): server=%q err=%v, want a", got, err)
+	}
+}
+
+func TestPoolStickyReroutesWhenPinnedEndpointDown(t *testing.T) {
+	a := newPoolTestServer(t, "a")
+	b := newPoolTestServer(t, "b")
+	const name = "sticky-reroute"
+	p := mustPoolCfg(t, stickyPoolConfig(name, time.Minute, a.URL(), b.URL()), 3, time.Hour)
+	defer p.Close()
+
+	// Pin s1 to a.
+	if got, err := callServerWithSession(t, p, "s1"); err != nil || got != "a" {
+		t.Fatalf("initial Call: server=%q err=%v, want a", got, err)
+	}
+	// Fail a 3 times: single/double failures must not evict the pin,
+	// and failed calls are never retried on b.
+	a.setFail(true)
+	for i := 0; i < 3; i++ {
+		if _, err := callServerWithSession(t, p, "s1"); err == nil {
+			t.Fatalf("failing Call %d: want error, got nil", i)
+		}
+	}
+	if a.Calls() != 4 || b.Calls() != 0 {
+		t.Fatalf("calls after 3 failures = a:%d b:%d, want a:4 b:0", a.Calls(), b.Calls())
+	}
+	// a is now down: the next call with s1 reroutes to b and re-pins.
+	for i := 0; i < 4; i++ {
+		got, err := callServerWithSession(t, p, "s1")
+		if err != nil {
+			t.Fatalf("Call %d after reroute: %v", i, err)
+		}
+		if got != "b" {
+			t.Errorf("Call %d after reroute served by %q, want b", i, got)
+		}
+	}
+	if got := stickyPinCount(t, name, "reroute"); got != 1 {
+		t.Errorf("reroute metric = %v, want 1", got)
+	}
+	// Initial miss (1) + 3 hits during a's failures + 3 hits on b after reroute = 6 hits.
+	if got := stickyPinCount(t, name, "hit"); got != 6 {
+		t.Errorf("hit metric = %v, want 6", got)
+	}
+	if got := stickyPinsGauge(t, name); got != 1 {
+		t.Errorf("pins gauge = %v, want 1", got)
+	}
+}
+
+func TestPoolStickyOffDoesNotPin(t *testing.T) {
+	a := newPoolTestServer(t, "a")
+	b := newPoolTestServer(t, "b")
+	p := mustPool(t, 3, time.Hour, a.URL(), b.URL())
+	defer p.Close()
+
+	var got []string
+	for i := 0; i < 6; i++ {
+		server, err := callServerWithSession(t, p, "s1")
+		if err != nil {
+			t.Fatalf("Call %d: %v", i, err)
+		}
+		got = append(got, server)
+	}
+	want := []string{"a", "b", "a", "b", "a", "b"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("call %d served by %q, want %q (sequence %v)", i, got[i], want[i], got)
+		}
+	}
+	for _, s := range append(a.Sessions(), b.Sessions()...) {
+		if s != "" {
+			t.Errorf("sticky off forwarded session %q, want empty", s)
+		}
+	}
+}
+
+func TestPoolStickyConcurrentFirstSight(t *testing.T) {
+	a := newPoolTestServer(t, "a")
+	b := newPoolTestServer(t, "b")
+	const name = "sticky-concurrent"
+	p := mustPoolCfg(t, stickyPoolConfig(name, time.Minute, a.URL(), b.URL()), 3, time.Hour)
+	defer p.Close()
+
+	const n = 50
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if _, err := callServerWithSession(t, p, "same-session"); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Call: %v", err)
+	}
+	if !((a.Calls() == n && b.Calls() == 0) || (a.Calls() == 0 && b.Calls() == n)) {
+		t.Errorf("calls = a:%d b:%d, want all %d on one endpoint", a.Calls(), b.Calls(), n)
+	}
+	if got := stickyPinCount(t, name, "miss"); got != 1 {
+		t.Errorf("miss metric = %v, want 1", got)
+	}
+	if got := stickyPinCount(t, name, "hit"); got != n-1 {
+		t.Errorf("hit metric = %v, want %d", got, n-1)
+	}
+}
+
+func TestPoolStickyResponseDrivenPin(t *testing.T) {
+	a := newPoolTestServer(t, "a")
+	b := newPoolTestServer(t, "b")
+	a.setRespSession("xyz")
+	const name = "sticky-response-pin"
+	p := mustPoolCfg(t, stickyPoolConfig(name, time.Minute, a.URL(), b.URL()), 3, time.Hour)
+	defer p.Close()
+
+	// Initialize arrives with no session ID: round-robin picks a, and
+	// a returns Mcp-Session-Id: xyz, which pins xyz -> a.
+	got, err := callServerWithSession(t, p, "")
+	if err != nil {
+		t.Fatalf("initialize Call: %v", err)
+	}
+	if got != "a" {
+		t.Fatalf("initialize served by %q, want a", got)
+	}
+	// Requests without a session ID are not counted in StickyPinTotal.
+	if m := stickyPinCount(t, name, "miss"); m != 0 {
+		t.Errorf("miss metric after sessionless call = %v, want 0", m)
+	}
+	if pins := stickyPinsGauge(t, name); pins != 1 {
+		t.Errorf("pins gauge after initialize = %v, want 1", pins)
+	}
+
+	// Next call carries xyz: even though round-robin's turn is b, the
+	// response-driven pin routes it to a.
+	for i := 0; i < 3; i++ {
+		got, err := callServerWithSession(t, p, "xyz")
+		if err != nil {
+			t.Fatalf("Call %d with xyz: %v", i, err)
+		}
+		if got != "a" {
+			t.Errorf("Call %d with xyz served by %q, want a", i, got)
+		}
+	}
+	if got := stickyPinCount(t, name, "hit"); got != 3 {
+		t.Errorf("hit metric = %v, want 3", got)
+	}
+
+	// Session rotation: a returns a new session ID, which also pins to a.
+	a.setRespSession("xyz-rotated")
+	if got, err := callServerWithSession(t, p, "xyz"); err != nil || got != "a" {
+		t.Fatalf("rotation Call: server=%q err=%v, want a", got, err)
+	}
+	if got, err := callServerWithSession(t, p, "xyz-rotated"); err != nil || got != "a" {
+		t.Fatalf("Call with rotated session: server=%q err=%v, want a", got, err)
+	}
+	if b.Calls() != 0 {
+		t.Errorf("b calls = %d, want 0", b.Calls())
+	}
+}
+
+func TestPoolStickySweeperDeletesExpiredPins(t *testing.T) {
+	a := newPoolTestServer(t, "a")
+	b := newPoolTestServer(t, "b")
+	const name = "sticky-sweeper"
+	p := mustPoolCfg(t, stickyPoolConfig(name, 50*time.Millisecond, a.URL(), b.URL()), 3, time.Hour)
+	defer p.Close()
+
+	if _, err := callServerWithSession(t, p, "s1"); err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	if got := stickyPinsGauge(t, name); got != 1 {
+		t.Fatalf("pins gauge = %v, want 1", got)
+	}
+	// The sweeper runs every max(TTL/2, 1s) = 1s; wait for it to drop
+	// the expired pin without any further lookup.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if stickyPinsGauge(t, name) == 0 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Errorf("pins gauge = %v after sweeper interval, want 0", stickyPinsGauge(t, name))
+}
+
+func TestPoolStickyStreamPinAndRelay(t *testing.T) {
+	type sessionStream interface{ SessionID() string }
+	a := newPoolTestServer(t, "a")
+	b := newPoolTestServer(t, "b")
+	a.setRespSession("stream-xyz")
+	const name = "sticky-stream"
+	p := mustPoolCfg(t, stickyPoolConfig(name, time.Minute, a.URL(), b.URL()), 3, time.Hour)
+	defer p.Close()
+
+	// Stream with no session picks a; a's Mcp-Session-Id is relayed
+	// through countingStream and response-pins stream-xyz -> a.
+	stream, err := p.Stream(context.Background(), &Request{JSONRPC: "2.0", ID: 1, Method: "initialize"})
+	if err != nil {
+		t.Fatalf("Stream 1: %v", err)
+	}
+	ss, ok := stream.(sessionStream)
+	if !ok {
+		_ = stream.Close()
+		t.Fatal("pool stream does not expose SessionID() when endpoint returned Mcp-Session-Id")
+	}
+	if got := ss.SessionID(); got != "stream-xyz" {
+		t.Errorf("pool stream SessionID() = %q, want stream-xyz", got)
+	}
+	if _, err := stream.Next(); err != nil {
+		t.Fatalf("Stream 1 Next: %v", err)
+	}
+	_ = stream.Close()
+
+	// Subsequent Call and Stream carrying stream-xyz both hit a.
+	if got, err := callServerWithSession(t, p, "stream-xyz"); err != nil || got != "a" {
+		t.Fatalf("Call with stream-xyz: server=%q err=%v, want a", got, err)
+	}
+	stream2, err := p.Stream(ContextWithSessionID(context.Background(), "stream-xyz"), &Request{JSONRPC: "2.0", ID: 2, Method: "tools/list"})
+	if err != nil {
+		t.Fatalf("Stream 2: %v", err)
+	}
+	data, err := stream2.Next()
+	_ = stream2.Close()
+	if err != nil {
+		t.Fatalf("Stream 2 Next: %v", err)
+	}
+	var resp Response
+	if err := json.Unmarshal(data, &resp); err != nil {
+		t.Fatalf("unmarshal Stream 2 event: %v", err)
+	}
+	if resp.Result["server"] != "a" {
+		t.Errorf("Stream 2 served by %v, want a", resp.Result["server"])
+	}
+	if b.Calls() != 0 {
+		t.Errorf("b calls = %d, want 0", b.Calls())
+	}
+
+	// Stream from an endpoint returning no session header does not
+	// implement SessionID().
+	c := newPoolTestServer(t, "c")
+	p2 := mustPoolCfg(t, stickyPoolConfig("sticky-stream-none", time.Minute, c.URL()), 3, time.Hour)
+	defer p2.Close()
+	sNoID, err := p2.Stream(context.Background(), &Request{JSONRPC: "2.0", ID: 3, Method: "tools/list"})
+	if err != nil {
+		t.Fatalf("Stream without session: %v", err)
+	}
+	defer sNoID.Close()
+	if _, ok := sNoID.(sessionStream); ok {
+		t.Error("pool stream implements SessionID() even though endpoint sent no Mcp-Session-Id")
+	}
+}
+
+func TestPoolStickyNotifyFollowsPin(t *testing.T) {
+	a := newPoolTestServer(t, "a")
+	b := newPoolTestServer(t, "b")
+	a.setRespSession("s1")
+	const name = "sticky-notify"
+	p := mustPoolCfg(t, stickyPoolConfig(name, time.Minute, a.URL(), b.URL()), 3, time.Hour)
+	defer p.Close()
+
+	// Initialize pins s1 -> a.
+	if got, err := callServerWithSession(t, p, ""); err != nil || got != "a" {
+		t.Fatalf("initialize: server=%q err=%v, want a", got, err)
+	}
+	// Five notifications carrying s1 must all land on a, not round-robin to b.
+	ctx := ContextWithSessionID(context.Background(), "s1")
+	for i := 0; i < 5; i++ {
+		if err := p.Notify(ctx, "notifications/initialized", nil); err != nil {
+			t.Fatalf("Notify %d: %v", i, err)
+		}
+	}
+	if a.Notifs() != 5 || b.Notifs() != 0 {
+		t.Errorf("notifs = a:%d b:%d, want a:5 b:0", a.Notifs(), b.Notifs())
+	}
+	seen := a.Sessions()
+	// First request was initialize (no session), next 5 were notifications with s1.
+	wantSessions := []string{"", "s1", "s1", "s1", "s1", "s1"}
+	if len(seen) != len(wantSessions) {
+		t.Fatalf("a sessions = %q, want %q", seen, wantSessions)
+	}
+	for i, want := range wantSessions {
+		if seen[i] != want {
+			t.Errorf("a session[%d] = %q, want %q", i, seen[i], want)
+		}
+	}
+	if got := stickyPinCount(t, name, "hit"); got != 5 {
+		t.Errorf("hit metric = %v, want 5", got)
 	}
 }

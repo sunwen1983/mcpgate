@@ -32,6 +32,9 @@ type fakeBackend struct {
 	resp  func(req *backend.Request) *backend.Response
 	// closed counts Close calls.
 	closed int
+	// sessionIDs records backend.SessionIDFromContext for every
+	// Call and Notify, in arrival order ("" when absent).
+	sessionIDs []string
 
 	notifyErr  error
 	notified   []notif
@@ -55,7 +58,19 @@ type fakeBackend struct {
 	// hold a stream open past a deadline (e.g. the server's
 	// WriteTimeout) without blocking on a channel.
 	streamDelays []time.Duration
+	// streamSession, when non-empty, wraps the returned EventStream
+	// so it exposes SessionID() == streamSession.
+	streamSession string
 }
+
+// fakeSessionStream wraps an EventStream to expose SessionID() like
+// backend's sessionStream does.
+type fakeSessionStream struct {
+	backend.EventStream
+	id string
+}
+
+func (s *fakeSessionStream) SessionID() string { return s.id }
 
 // sliceStream is an EventStream over canned payloads.
 type sliceStream struct {
@@ -112,11 +127,15 @@ func (f *fakeBackend) Stream(ctx context.Context, _ *backend.Request) (backend.E
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.streamCalls++
+	f.sessionIDs = append(f.sessionIDs, backend.SessionIDFromContext(ctx))
 	if f.err != nil {
 		return nil, f.err
 	}
 	s := &sliceStream{events: f.streamEvents, delays: f.streamDelays, err: f.streamErr, block: f.streamBlock, ctx: ctx, done: make(chan struct{})}
 	f.lastStream = s
+	if f.streamSession != "" {
+		return &fakeSessionStream{EventStream: s, id: f.streamSession}, nil
+	}
 	return s, nil
 }
 
@@ -174,10 +193,11 @@ type notif struct {
 
 func (f *fakeBackend) Name() string { return "fake" }
 
-func (f *fakeBackend) Call(_ context.Context, req *backend.Request) (*backend.Response, error) {
+func (f *fakeBackend) Call(ctx context.Context, req *backend.Request) (*backend.Response, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
+	f.sessionIDs = append(f.sessionIDs, backend.SessionIDFromContext(ctx))
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -187,10 +207,11 @@ func (f *fakeBackend) Call(_ context.Context, req *backend.Request) (*backend.Re
 	return &backend.Response{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"ok": true}}, nil
 }
 
-func (f *fakeBackend) Notify(_ context.Context, method string, params map[string]any) error {
+func (f *fakeBackend) Notify(ctx context.Context, method string, params map[string]any) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.notifCount++
+	f.sessionIDs = append(f.sessionIDs, backend.SessionIDFromContext(ctx))
 	if f.notifyErr != nil {
 		return f.notifyErr
 	}
@@ -217,6 +238,14 @@ func (f *fakeBackend) Calls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.calls
+}
+
+// SessionIDs returns the session ID each Call/Notify saw on its
+// context, in arrival order.
+func (f *fakeBackend) SessionIDs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.sessionIDs...)
 }
 
 func (f *fakeBackend) Notifications() []notif {

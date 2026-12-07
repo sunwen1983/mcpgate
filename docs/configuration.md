@@ -59,6 +59,9 @@ backends:
     #                                     # weighted_round_robin, or least_connections
     # weights: [2, 1]                    # weighted_round_robin only: per-endpoint share,
     #                                     # in endpoints order; each >= 1, default 1
+    # sticky_sessions: true               # pin each Mcp-Session-Id to the
+    #                                     # endpoint that served its initialize
+    # sticky_session_ttl: 30m             # idle time before a pin expires (default 30m)
     # auth: {type: "bearer", token: "..."}  # http: gateway -> backend auth
     # headers:                            # http: static headers injected into
     #   X-Gateway: "mcpgate"              #   every request to this backend
@@ -113,6 +116,8 @@ backends:
 | `backends[].endpoints` | no | http only: pool of endpoint URLs instead of `url` (mutually exclusive; see "Load balancing") |
 | `backends[].strategy` | no | Load-balancing strategy across `endpoints`: `round_robin` (default), `weighted_round_robin`, or `least_connections` (see "Load balancing") |
 | `backends[].weights` | no | `weighted_round_robin` only: per-endpoint share, in `endpoints` order; each ≥ 1, default 1 |
+| `backends[].sticky_sessions` | no | http only: pin each `Mcp-Session-Id` to the endpoint that served its `initialize` (default off; see "Session affinity") |
+| `backends[].sticky_session_ttl` | no | Idle time before a pin expires; default `30m`; requires `sticky_sessions` |
 | `backends[].auth` | no | `bearer` (token) or `basic` (username/password) |
 | `backends[].headers` | no | http only: static headers injected into every backend request; backend auth wins on name clashes |
 | `backends[].tool_filter.allow` | no | Non-empty: only these tools are exposed |

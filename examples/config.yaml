@@ -113,6 +113,8 @@ backends:
   #   #   - "http://localhost:9000/mcp"
   #   #   - "http://localhost:9001/mcp"
   #   # strategy: "round_robin"
+  #   # sticky_sessions: true
+  #   # sticky_session_ttl: 30m
   #   cache:
   #     tools_list_ttl: 60s
   #     tools_call_ttl: 0s

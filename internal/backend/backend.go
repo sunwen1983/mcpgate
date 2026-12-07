@@ -41,6 +41,33 @@ type Response struct {
 	ID      any            `json:"id,omitempty"`
 	Result  map[string]any `json:"result,omitempty"`
 	Error   *Error         `json:"error,omitempty"`
+	// SessionID is the Mcp-Session-Id the backend returned with this
+	// response (HTTP header, not JSON-RPC body), or empty. It is never
+	// serialized and never cached; the gateway relays it to the
+	// client when sticky sessions are on.
+	SessionID string `json:"-"`
+}
+
+// sessionHeader is the Streamable HTTP session header (MCP spec).
+const sessionHeader = "Mcp-Session-Id"
+
+// sessionIDKey is the context key for the client's MCP session ID.
+type sessionIDKey struct{}
+
+// ContextWithSessionID returns ctx carrying the client's MCP session
+// ID (its Mcp-Session-Id header). The gateway sets it once per
+// request; Call, Notify, and Stream read it, so the Backend
+// interface needs no session parameter. Session IDs are opaque and,
+// like credentials, never logged.
+func ContextWithSessionID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, sessionIDKey{}, id)
+}
+
+// SessionIDFromContext returns the MCP session ID carried by ctx, or
+// "" when there is none.
+func SessionIDFromContext(ctx context.Context) string {
+	id, _ := ctx.Value(sessionIDKey{}).(string)
+	return id
 }
 
 // Error is a JSON-RPC 2.0 error object.
@@ -399,7 +426,9 @@ func (b *httpBackend) Name() string { return b.name }
 // newRequest builds the POST for one JSON-RPC message, with the
 // headers and backend auth Call, Notify, and Stream all share.
 // Static headers are applied first, so backend auth always wins on
-// a name clash.
+// a name clash. With sticky sessions on, the client's session ID
+// (from ctx) is set after the static headers, so the live session
+// wins over a configured header of the same name.
 func (b *httpBackend) newRequest(ctx context.Context, req *Request) (*http.Request, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -412,6 +441,9 @@ func (b *httpBackend) newRequest(ctx context.Context, req *Request) (*http.Reque
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json, text/event-stream")
 	b.setHeaders(httpReq)
+	if id := SessionIDFromContext(ctx); b.cfg.StickySessions && id != "" {
+		httpReq.Header.Set(sessionHeader, id)
+	}
 	switch b.cfg.Auth.Type {
 	case "bearer":
 		httpReq.Header.Set("Authorization", "Bearer "+b.cfg.Auth.Token)
@@ -477,12 +509,18 @@ func (b *httpBackend) Call(ctx context.Context, req *Request) (*Response, error)
 	// connections), turning every call into a timeout. True streaming
 	// passthrough of events to the client is not supported yet.
 	ct := resp.Header.Get("Content-Type")
+	sessionID := resp.Header.Get(sessionHeader)
 	if isSSEContentType(ct) {
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
 			respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 			return nil, fmt.Errorf("http backend %s: unexpected status %d: %s", b.name, resp.StatusCode, truncate(respBody, 200))
 		}
-		return parseSSEResponse(io.LimitReader(resp.Body, 10<<20), req.ID, b.name)
+		rpcResp, err := parseSSEResponse(io.LimitReader(resp.Body, 10<<20), req.ID, b.name)
+		if err != nil {
+			return nil, err
+		}
+		rpcResp.SessionID = sessionID
+		return rpcResp, nil
 	}
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
 	if err != nil {
@@ -523,6 +561,7 @@ func (b *httpBackend) Call(ctx context.Context, req *Request) (*Response, error)
 	if err != nil || string(gotID) != string(wantID) {
 		return nil, fmt.Errorf("http backend %s: response id %s does not match request id %s", b.name, gotID, wantID)
 	}
+	rpcResp.SessionID = sessionID
 	return &rpcResp, nil
 }
 
@@ -556,6 +595,7 @@ func (b *httpBackend) Stream(ctx context.Context, req *Request) (EventStream, er
 		return nil, fmt.Errorf("http backend %s: request failed: %w", b.name, err)
 	}
 	ct := resp.Header.Get("Content-Type")
+	sessionID := resp.Header.Get(sessionHeader)
 	if isSSEContentType(ct) {
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
 			respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -563,7 +603,7 @@ func (b *httpBackend) Stream(ctx context.Context, req *Request) (EventStream, er
 			cancel()
 			return nil, fmt.Errorf("http backend %s: unexpected status %d: %s", b.name, resp.StatusCode, truncate(respBody, 200))
 		}
-		return &httpEventStream{name: b.name, cancel: cancel, body: resp.Body, sc: newSSEScanner(resp.Body)}, nil
+		return wrapSessionStream(&httpEventStream{name: b.name, cancel: cancel, body: resp.Body, sc: newSSEScanner(resp.Body)}, sessionID), nil
 	}
 	// Plain JSON: read the whole body (bounded like Call) and yield it
 	// as one event. The request is complete, so its timeout can go.
@@ -579,7 +619,7 @@ func (b *httpBackend) Stream(ctx context.Context, req *Request) (EventStream, er
 	if !isJSONContentType(ct) {
 		return nil, fmt.Errorf("http backend %s: unsupported content type %q", b.name, ct)
 	}
-	return &singleEventStream{data: body}, nil
+	return wrapSessionStream(&singleEventStream{data: body}, sessionID), nil
 }
 
 // httpEventStream yields SSE events from a live backend response.
@@ -630,6 +670,31 @@ func (s *singleEventStream) Next() ([]byte, error) {
 }
 
 func (s *singleEventStream) Close() error { return nil }
+
+// sessionStream wraps an EventStream to carry the backend's
+// Mcp-Session-Id response header without changing the EventStream
+// interface. Callers (the pool and gateway) inspect it with an
+// optional interface{ SessionID() string } type assertion.
+type sessionStream struct {
+	EventStream
+	sessionID string
+}
+
+func (s *sessionStream) SessionID() string { return s.sessionID }
+
+func wrapSessionStream(s EventStream, sessionID string) EventStream {
+	if sessionID == "" {
+		return s
+	}
+	return &sessionStream{EventStream: s, sessionID: sessionID}
+}
+
+func streamSessionID(s EventStream) string {
+	if ss, ok := s.(interface{ SessionID() string }); ok {
+		return ss.SessionID()
+	}
+	return ""
+}
 
 // maxStdioLineBytes caps one stdio response line — the stdio analogue
 // of the HTTP path's 10MB body cap. Without it a backend emitting an

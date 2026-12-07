@@ -452,6 +452,39 @@ without Prometheus. Pooling is http-only (`stdio` backends are single
 processes); `url` and `endpoints` are mutually exclusive, and
 existing single-`url` configurations behave exactly as before.
 
+### Session affinity (sticky routing)
+
+Stateful MCP servers keep session state on one replica: after
+`initialize` the server issues an `Mcp-Session-Id`, and every later
+request for that session must reach the same replica. Enable
+`sticky_sessions` on a pooled backend and the gateway pins each
+session to the endpoint that served its `initialize`:
+
+```yaml
+backends:
+  - name: "remote"
+    transport: "http"
+    endpoints:
+      - "http://10.0.0.1:9000/mcp"
+      - "http://10.0.0.2:9000/mcp"
+    sticky_sessions: true
+    sticky_session_ttl: 30m   # idle time before a pin expires; default 30m
+```
+
+Sticky is a pre-filter on the pick, not a fourth strategy: a request
+carrying a session ID goes to its pinned endpoint when that endpoint is
+eligible, and otherwise falls back to the configured `strategy` (which
+picks the replacement and re-pins). A pinned endpoint that is down
+re-routes the next request elsewhere; the client re-initializes on the
+new endpoint, which is the recovery the MCP spec defines. Pins live in
+memory, per gateway process: a restart, a config reload that changes
+the backend's connection, or TTL expiry drops them, and the next
+request re-pins. The `mcpgate_sticky_pin_total{backend,result}`
+counter (`hit` / `miss` / `reroute`) and the `mcpgate_sticky_pins`
+gauge report pin behavior. Sticky works on single-`url` backends too:
+with nothing to pin, it only forwards the session ID so a stateful
+server can find its session. It is off by default.
+
 ### Distributed rate limiting / shared cache (Redis)
 
 By default each replica enforces its own per-key token budget, so a
@@ -530,6 +563,8 @@ no effect in stdio mode.
 | `mcpgate_breaker_state` | backend | `0` closed, `1` half-open, `2` open |
 | `mcpgate_backend_health` | backend | `1` healthy, `0` unhealthy (only for backends with health checks enabled) |
 | `mcpgate_backend_endpoints_healthy` | backend | Endpoints currently in rotation (only for backends with `endpoints` configured) |
+| `mcpgate_sticky_pin_total` | backend, result | Sticky-session pin lookups by outcome (`hit`, `miss`, `reroute`) |
+| `mcpgate_sticky_pins` | backend | Active sticky-session pins per pooled backend |
 | `mcpgate_rate_limit_rejections_total` | key_name | Rejected requests per API key name |
 | `mcpgate_rate_limit_errors_total` | — | Redis-backed rate-limit checks that errored and failed open |
 | `mcpgate_notifications_total` | backend, method, status | Notifications by outcome (`forwarded`, `dropped`, `failed`) |
@@ -537,7 +572,7 @@ no effect in stdio mode.
 
 Logs are structured JSON (via `log/slog`) with `request_id`, `api_key`
 (name only), `backend`, `method`, cache outcome, and latency. Backend
-credentials and API key values never appear in logs.
+credentials, API key values, and session IDs never appear in logs.
 
 ## Development
 
