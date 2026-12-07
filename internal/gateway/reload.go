@@ -242,8 +242,8 @@ func (d configDiff) toolsListChanged() bool {
 
 // backendIdentityChanges names the connection-identity fields that
 // differ between two configs for the same backend: transport,
-// command, env, URL, endpoints, strategy, weights, auth, headers,
-// timeout. A change here rebuilds the backend client on reload (see
+// command, env, URL, endpoints, strategy, weights, sticky sessions
+// (flag and TTL), auth, headers, timeout. A change here rebuilds the backend client on reload (see
 // reload); an empty return means the backend's identity is unchanged.
 func backendIdentityChanges(old, new config.Backend) []string {
 	var changed []string
@@ -267,6 +267,14 @@ func backendIdentityChanges(old, new config.Backend) []string {
 	}
 	if !reflect.DeepEqual(old.Weights, new.Weights) {
 		changed = append(changed, "weights")
+	}
+	// Session pins live in the pool client, so a sticky change
+	// rebuilds it and drops every pin; clients re-initialize.
+	if old.StickySessions != new.StickySessions {
+		changed = append(changed, "sticky_sessions")
+	}
+	if old.StickySessionTTL != new.StickySessionTTL {
+		changed = append(changed, "sticky_session_ttl")
 	}
 	if !reflect.DeepEqual(old.Auth, new.Auth) {
 		changed = append(changed, "auth")

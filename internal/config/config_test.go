@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -818,6 +819,102 @@ backends:
 	}
 	if l.Strategy != config.StrategyLeastConnections {
 		t.Errorf("Strategy = %q, want %q", l.Strategy, config.StrategyLeastConnections)
+	}
+}
+
+func TestLoadValidStickySessions(t *testing.T) {
+	yaml := `
+listen: ":8080"
+api_keys: [{key: "k", name: "n"}]
+backends:
+  - name: "pooled"
+    transport: "http"
+    endpoints:
+      - "http://localhost:9000/mcp"
+      - "http://localhost:9001/mcp"
+    sticky_sessions: true
+    sticky_session_ttl: 45m
+  - name: "single"
+    transport: "http"
+    url: "http://localhost:9002/mcp"
+    sticky_sessions: true
+  - name: "plain"
+    transport: "http"
+    url: "http://localhost:9003/mcp"
+`
+	cfg, err := config.Load(writeTempConfig(t, yaml))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	p, ok := cfg.FindBackend("pooled")
+	if !ok {
+		t.Fatal("FindBackend(pooled) not found")
+	}
+	if !p.StickySessions {
+		t.Error("pooled StickySessions = false, want true")
+	}
+	if time.Duration(p.StickySessionTTL) != 45*time.Minute {
+		t.Errorf("pooled StickySessionTTL = %v, want 45m", time.Duration(p.StickySessionTTL))
+	}
+	s, ok := cfg.FindBackend("single")
+	if !ok {
+		t.Fatal("FindBackend(single) not found")
+	}
+	if !s.StickySessions {
+		t.Error("single StickySessions = false, want true")
+	}
+	if s.StickySessionTTL != 0 {
+		t.Errorf("single StickySessionTTL = %v, want 0 (default)", time.Duration(s.StickySessionTTL))
+	}
+	// Default off: an existing config is unchanged.
+	pl, ok := cfg.FindBackend("plain")
+	if !ok {
+		t.Fatal("FindBackend(plain) not found")
+	}
+	if pl.StickySessions {
+		t.Error("plain StickySessions = true, want false (default off)")
+	}
+}
+
+// TestLoadInvalidStickySessions checks each sticky rejection by its
+// message: the YAML decoder already rejects unknown fields, so a bare
+// "Load failed" assertion would pass before the fields existed.
+func TestLoadInvalidStickySessions(t *testing.T) {
+	cases := map[string]struct {
+		yaml    string
+		wantErr string
+	}{
+		"sticky on stdio backend": {`
+listen: ":8080"
+api_keys: [{key: "k", name: "n"}]
+backends: [{name: "b", transport: "stdio", command: ["./x"], sticky_sessions: true}]
+`, "sticky_sessions is only valid for http transport"},
+		"ttl on stdio backend": {`
+listen: ":8080"
+api_keys: [{key: "k", name: "n"}]
+backends: [{name: "b", transport: "stdio", command: ["./x"], sticky_session_ttl: 30m}]
+`, "sticky_session_ttl is only valid for http transport"},
+		"ttl without sticky": {`
+listen: ":8080"
+api_keys: [{key: "k", name: "n"}]
+backends: [{name: "b", transport: "http", endpoints: ["http://y", "http://z"], sticky_session_ttl: 30m}]
+`, "sticky_session_ttl requires sticky_sessions"},
+		"negative ttl": {`
+listen: ":8080"
+api_keys: [{key: "k", name: "n"}]
+backends: [{name: "b", transport: "http", endpoints: ["http://y", "http://z"], sticky_sessions: true, sticky_session_ttl: -1m}]
+`, "sticky_session_ttl must not be negative"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := config.Load(writeTempConfig(t, tc.yaml))
+			if err == nil {
+				t.Fatalf("Load = nil error, want %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("Load error = %q, want it to contain %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 

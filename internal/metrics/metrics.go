@@ -13,6 +13,11 @@
 //     present for backends with health checks enabled
 //   - mcpgate_backend_endpoints_healthy{backend} — endpoints currently
 //     in rotation; only present for backends with endpoints configured
+//   - mcpgate_sticky_pin_total{backend,result} — sticky-session pin
+//     lookups by outcome (result: hit, miss, reroute); only counts
+//     requests that carried a session ID into a sticky pool
+//   - mcpgate_sticky_pins{backend} — active sticky-session pins per
+//     pooled backend; only present for sticky pooled backends
 //   - mcpgate_rate_limit_rejections_total{key_name}
 //   - mcpgate_rate_limit_errors_total — Redis-backed limiter errors
 //     (each failed check fails open, so the request is allowed)
@@ -72,6 +77,16 @@ var (
 	EndpointsHealthy = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "mcpgate_backend_endpoints_healthy",
 		Help: "Endpoints currently in rotation per pooled backend. Only set for backends with endpoints configured.",
+	}, []string{"backend"})
+
+	StickyPinTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "mcpgate_sticky_pin_total",
+		Help: "Sticky-session pin lookups by backend and outcome (hit, miss, reroute).",
+	}, []string{"backend", "result"})
+
+	StickyPins = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "mcpgate_sticky_pins",
+		Help: "Current number of active sticky-session pins per pooled backend.",
 	}, []string{"backend"})
 
 	RateLimitRejections = promauto.NewCounterVec(prometheus.CounterOpts{

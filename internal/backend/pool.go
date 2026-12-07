@@ -46,7 +46,24 @@ const (
 	// poolCooldown is how long a failed endpoint stays out of rotation
 	// before it is tried again.
 	poolCooldown = 30 * time.Second
+
+	// defaultStickyTTL is how long an idle sticky-session pin survives
+	// when sticky_session_ttl is omitted (zero).
+	defaultStickyTTL = 30 * time.Minute
+	// Sweeper cadence bounds: max(TTL/2, 1s), capped at 5m.
+	minSweepInterval = time.Second
+	maxSweepInterval = 5 * time.Minute
+	// maxSessionIDBytes mirrors the gateway cap: overly long session
+	// headers are treated as absent so abusive input cannot bloat keys.
+	maxSessionIDBytes = 256
 )
+
+// stickyPin remembers which endpoint owns a session and when it was
+// last used (sliding TTL). Guarded by poolBackend.pinsMu.
+type stickyPin struct {
+	ep       *poolEndpoint
+	lastSeen time.Time
+}
 
 // poolEndpoint is one URL inside a pool, with its failure state.
 type poolEndpoint struct {
@@ -146,6 +163,16 @@ type poolBackend struct {
 	// updates every candidate's currentWeight as one step, so two
 	// concurrent picks must not interleave.
 	mu sync.Mutex
+
+	// Session affinity (sticky_sessions). Guarded by pinsMu, separate
+	// from mu so pin lookups do not contend with weighted picks.
+	sticky    bool
+	stickyTTL time.Duration
+	pinsMu    sync.RWMutex
+	pins      map[string]*stickyPin
+	stopCh    chan struct{}
+	stopOnce  sync.Once
+	sweepWG   sync.WaitGroup
 }
 
 // newPoolBackend builds a pool of one httpBackend per URL. The
@@ -186,6 +213,16 @@ func newPoolBackend(cfg config.Backend, urls []string, failureThreshold int, coo
 	p := &poolBackend{
 		name:     cfg.Name,
 		strategy: strategy,
+		sticky:   cfg.StickySessions,
+	}
+	if p.sticky {
+		ttl := time.Duration(cfg.StickySessionTTL)
+		if ttl <= 0 {
+			ttl = defaultStickyTTL
+		}
+		p.stickyTTL = ttl
+		p.pins = make(map[string]*stickyPin)
+		p.stopCh = make(chan struct{})
 	}
 	for i, u := range urls {
 		if weights[i] < 1 {
@@ -203,6 +240,11 @@ func newPoolBackend(cfg config.Backend, urls []string, failureThreshold int, coo
 		})
 	}
 	metrics.EndpointsHealthy.WithLabelValues(cfg.Name).Set(float64(len(urls)))
+	if p.sticky {
+		metrics.StickyPins.WithLabelValues(cfg.Name).Set(0)
+		p.sweepWG.Add(1)
+		go p.sweepLoop(stickySweepInterval(p.stickyTTL))
+	}
 	return p, nil
 }
 
@@ -236,11 +278,119 @@ func (p *poolBackend) EndpointsStatus() []EndpointStatus {
 
 func (p *poolBackend) Name() string { return p.name }
 
-// pickEndpoint returns the next endpoint under the pool's strategy,
+// pickEndpoint returns the endpoint for a request carrying sessionID
+// ("" when absent). With sticky sessions on and a valid sessionID, a
+// live pin whose endpoint is eligible wins over the configured
+// strategy (hit); otherwise the strategy picks, recording a fresh pin
+// atomically under pinsMu (miss, or reroute when an existing pin's
+// endpoint was down). When every endpoint is down, the pool falls
+// through to the existing all-down round-robin without pinning to an
+// ineligible endpoint.
+func (p *poolBackend) pickEndpoint(sessionID string) *poolEndpoint {
+	if !p.sticky || sessionID == "" || len(sessionID) > maxSessionIDBytes {
+		return p.pickByStrategy()
+	}
+	now := time.Now()
+	p.pinsMu.RLock()
+	if pin, ok := p.pins[sessionID]; ok && !p.pinExpired(pin, now) && pin.ep.eligible(now) {
+		if now.Sub(pin.lastSeen) < p.stickyTTL/4 {
+			ep := pin.ep
+			p.pinsMu.RUnlock()
+			metrics.StickyPinTotal.WithLabelValues(p.name, "hit").Inc()
+			return ep
+		}
+	}
+	p.pinsMu.RUnlock()
+
+	p.pinsMu.Lock()
+	defer p.pinsMu.Unlock()
+
+	result := "miss"
+	if pin, ok := p.pins[sessionID]; ok {
+		if !p.pinExpired(pin, now) {
+			if pin.ep.eligible(now) {
+				pin.lastSeen = now
+				metrics.StickyPinTotal.WithLabelValues(p.name, "hit").Inc()
+				return pin.ep
+			}
+			result = "reroute"
+		}
+		delete(p.pins, sessionID)
+	}
+	ep := p.pickByStrategy()
+	if ep.eligible(now) {
+		p.pins[sessionID] = &stickyPin{ep: ep, lastSeen: now}
+	}
+	metrics.StickyPins.WithLabelValues(p.name).Set(float64(len(p.pins)))
+	metrics.StickyPinTotal.WithLabelValues(p.name, result).Inc()
+	return ep
+}
+
+// pin records or refreshes a response-driven pin (for example after
+// initialize returns a new Mcp-Session-Id, or when a backend rotates
+// the session ID). It does not count in StickyPinTotal, which only
+// counts inbound session lookups.
+func (p *poolBackend) pin(sessionID string, ep *poolEndpoint) {
+	if !p.sticky || sessionID == "" || len(sessionID) > maxSessionIDBytes {
+		return
+	}
+	now := time.Now()
+	p.pinsMu.Lock()
+	p.pins[sessionID] = &stickyPin{ep: ep, lastSeen: now}
+	metrics.StickyPins.WithLabelValues(p.name).Set(float64(len(p.pins)))
+	p.pinsMu.Unlock()
+}
+
+func (p *poolBackend) pinExpired(pin *stickyPin, now time.Time) bool {
+	return now.Sub(pin.lastSeen) >= p.stickyTTL
+}
+
+// stickySweepInterval returns max(ttl/2, 1s) capped at 5m.
+func stickySweepInterval(ttl time.Duration) time.Duration {
+	d := ttl / 2
+	if d < minSweepInterval {
+		d = minSweepInterval
+	}
+	if d > maxSweepInterval {
+		d = maxSweepInterval
+	}
+	return d
+}
+
+func (p *poolBackend) sweepLoop(interval time.Duration) {
+	defer p.sweepWG.Done()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-p.stopCh:
+			return
+		case now := <-ticker.C:
+			p.sweepExpired(now)
+		}
+	}
+}
+
+func (p *poolBackend) sweepExpired(now time.Time) {
+	p.pinsMu.Lock()
+	deleted := false
+	for id, pin := range p.pins {
+		if p.pinExpired(pin, now) {
+			delete(p.pins, id)
+			deleted = true
+		}
+	}
+	if deleted {
+		metrics.StickyPins.WithLabelValues(p.name).Set(float64(len(p.pins)))
+	}
+	p.pinsMu.Unlock()
+}
+
+// pickByStrategy returns the next endpoint under the pool's strategy,
 // skipping endpoints that are down. When every endpoint is down it
 // falls back to round-robin over all of them, so a recovered endpoint
 // gets traffic again instead of every request failing.
-func (p *poolBackend) pickEndpoint() *poolEndpoint {
+func (p *poolBackend) pickByStrategy() *poolEndpoint {
 	switch p.strategy {
 	case config.StrategyWeightedRoundRobin:
 		return p.pickWeighted()
@@ -346,7 +496,7 @@ func (p *poolBackend) reportHealth() {
 // down; the request itself is not retried elsewhere (see the package
 // comment).
 func (p *poolBackend) Call(ctx context.Context, req *Request) (*Response, error) {
-	ep := p.pickEndpoint()
+	ep := p.pickEndpoint(SessionIDFromContext(ctx))
 	ep.begin()
 	defer ep.end()
 	resp, err := ep.backend.Call(ctx, req)
@@ -359,13 +509,14 @@ func (p *poolBackend) Call(ctx context.Context, req *Request) (*Response, error)
 	if ep.recordSuccess() {
 		p.reportHealth()
 	}
+	p.pin(resp.SessionID, ep)
 	return resp, nil
 }
 
-// Notify forwards the notification to the next endpoint in rotation,
-// with the same failure accounting as Call.
+// Notify forwards the notification to the pinned endpoint (or next in
+// rotation), with the same failure accounting as Call.
 func (p *poolBackend) Notify(ctx context.Context, method string, params map[string]any) error {
-	ep := p.pickEndpoint()
+	ep := p.pickEndpoint(SessionIDFromContext(ctx))
 	ep.begin()
 	defer ep.end()
 	if err := ep.backend.Notify(ctx, method, params); err != nil {
@@ -387,7 +538,7 @@ func (p *poolBackend) Notify(ctx context.Context, method string, params map[stri
 // flight on its endpoint until it is closed, so least-connections
 // sees long-lived SSE streams as load.
 func (p *poolBackend) Stream(ctx context.Context, req *Request) (EventStream, error) {
-	ep := p.pickEndpoint()
+	ep := p.pickEndpoint(SessionIDFromContext(ctx))
 	ep.begin()
 	streamer, ok := ep.backend.(Streamer)
 	if !ok {
@@ -405,7 +556,9 @@ func (p *poolBackend) Stream(ctx context.Context, req *Request) (EventStream, er
 	if ep.recordSuccess() {
 		p.reportHealth()
 	}
-	return &countingStream{EventStream: stream, ep: ep}, nil
+	sid := streamSessionID(stream)
+	p.pin(sid, ep)
+	return wrapSessionStream(&countingStream{EventStream: stream, ep: ep}, sid), nil
 }
 
 // countingStream releases its endpoint's in-flight slot when the
@@ -422,8 +575,13 @@ func (s *countingStream) Close() error {
 	return s.EventStream.Close()
 }
 
-// Close releases every endpoint's resources.
+// Close stops the sticky-pin sweeper (if running) and releases every
+// endpoint's resources.
 func (p *poolBackend) Close() error {
+	if p.stopCh != nil {
+		p.stopOnce.Do(func() { close(p.stopCh) })
+		p.sweepWG.Wait()
+	}
 	var firstErr error
 	for _, ep := range p.endpoints {
 		if err := ep.backend.Close(); err != nil && firstErr == nil {

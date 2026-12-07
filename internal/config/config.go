@@ -261,6 +261,16 @@ type Backend struct {
 	// Endpoints; each weight must be at least 1 and defaults to 1
 	// when omitted. Only valid with that strategy.
 	Weights []int `yaml:"weights,omitempty"`
+	// StickySessions enables session affinity: the client's
+	// Mcp-Session-Id is forwarded to the backend, the backend's is
+	// relayed to the client, and a pooled backend pins each session
+	// to the endpoint that served it (a pre-filter on Strategy, not a
+	// strategy of its own). Only valid for transport "http"; off by
+	// default, so existing configs behave exactly as before.
+	StickySessions bool `yaml:"sticky_sessions,omitempty"`
+	// StickySessionTTL is how long a session pin survives without
+	// traffic (sliding). Zero means 30m. Requires StickySessions.
+	StickySessionTTL Duration `yaml:"sticky_session_ttl,omitempty"`
 	// Auth authenticates the gateway to the backend.
 	Auth BackendAuth `yaml:"auth"`
 	// Headers are static headers injected into every request sent to an
@@ -541,6 +551,12 @@ func (c *Config) Validate() error {
 			if len(b.Weights) > 0 {
 				return fmt.Errorf("backends[%d] (%s): weights are only valid for http transport", i, b.Name)
 			}
+			if b.StickySessions {
+				return fmt.Errorf("backends[%d] (%s): sticky_sessions is only valid for http transport", i, b.Name)
+			}
+			if b.StickySessionTTL != 0 {
+				return fmt.Errorf("backends[%d] (%s): sticky_session_ttl is only valid for http transport", i, b.Name)
+			}
 		case "http":
 			if b.URL != "" && len(b.Endpoints) > 0 {
 				return fmt.Errorf("backends[%d] (%s): url and endpoints are mutually exclusive", i, b.Name)
@@ -569,6 +585,9 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("backends[%d] (%s): unknown load balancing strategy %q", i, b.Name, b.Strategy)
 			}
 			if err := validateWeights(b); err != nil {
+				return fmt.Errorf("backends[%d] (%s): %w", i, b.Name, err)
+			}
+			if err := validateSticky(b); err != nil {
 				return fmt.Errorf("backends[%d] (%s): %w", i, b.Name, err)
 			}
 		default:
@@ -633,6 +652,19 @@ func validateWeights(b Backend) error {
 		if w < 1 {
 			return fmt.Errorf("weights[%d] = %d, want at least 1", i, w)
 		}
+	}
+	return nil
+}
+
+// validateSticky checks a backend's session-affinity settings: a TTL
+// only means anything with sticky_sessions on, and must not be
+// negative (zero means the 30m default).
+func validateSticky(b Backend) error {
+	if b.StickySessionTTL < 0 {
+		return fmt.Errorf("sticky_session_ttl must not be negative")
+	}
+	if b.StickySessionTTL != 0 && !b.StickySessions {
+		return fmt.Errorf("sticky_session_ttl requires sticky_sessions")
 	}
 	return nil
 }

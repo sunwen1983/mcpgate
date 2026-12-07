@@ -104,6 +104,12 @@ func TestDiffConfigs(t *testing.T) {
 			c.Backends[0].URL = ""
 			c.Backends[0].Strategy = "least_connections"
 		}), []string{"backends.fake.connection"}, nil, true},
+		{"backend sticky sessions change", with(func(c *config.Config) {
+			c.Backends[0].StickySessions = true
+		}), []string{"backends.fake.connection"}, nil, true},
+		{"backend sticky session ttl change", with(func(c *config.Config) {
+			c.Backends[0].StickySessionTTL = config.Duration(10 * time.Minute)
+		}), []string{"backends.fake.connection"}, nil, true},
 		{"backend headers change", with(func(c *config.Config) {
 			c.Backends[0].Headers = map[string]string{"X-Tenant": "acme"}
 		}), []string{"backends.fake.connection"}, nil, true},
