@@ -1,0 +1,33 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "mcpgate",
+  "description": "Production gateway for MCP servers: API-key auth, rate limiting, caching, metrics.",
+  "owner": {
+    "name": "Wen Sun",
+    "url": "https://github.com/sunwen1983"
+  },
+  "plugins": [
+    {
+      "name": "mcpgate",
+      "source": "./",
+      "description": "Production gateway for MCP servers: API-key auth, rate limiting, caching, metrics.",
+      "version": "0.3.0",
+      "author": {
+        "name": "Wen Sun",
+        "url": "https://github.com/sunwen1983"
+      },
+      "homepage": "https://github.com/sunwen1983/mcpgate",
+      "repository": "https://github.com/sunwen1983/mcpgate",
+      "license": "MIT",
+      "keywords": [
+        "mcp",
+        "gateway",
+        "proxy",
+        "auth",
+        "rate-limit",
+        "cache",
+        "metrics"
+      ]
+    }
+  ]
+}
