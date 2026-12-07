@@ -1,6 +1,6 @@
 {
   "name": "mcpgate",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Production gateway for MCP servers: API-key auth, rate limiting, caching, metrics.",
   "author": {
     "name": "Wen Sun",

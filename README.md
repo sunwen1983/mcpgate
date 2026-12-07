@@ -62,7 +62,7 @@ go install github.com/sunwen1983/mcpgate/cmd/mcpgate@latest
 # Or Docker — the image ships the gateway plus the echo demo backend,
 # so it serves on :8080 with no config file of your own (demo key
 # "test-only-demo-key" — rotate it for real use, as with the example config)
-docker run --rm -p 8080:8080 ghcr.io/sunwen1983/mcpgate:main
+docker run --rm -p 8080:8080 ghcr.io/sunwen1983/mcpgate:0.3.1
 ```
 
 For your own backends, mount a config file: `-v $PWD/config.yaml:/app/config.yaml`
