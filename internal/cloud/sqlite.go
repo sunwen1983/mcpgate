@@ -173,6 +173,26 @@ func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 	return &u, nil
 }
 
+func (s *SQLiteStore) UpsertUser(ctx context.Context, githubID int64, login, avatarURL string) (*User, error) {
+	id, err := newOpaqueID("u_")
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO users(id, github_id, github_login, avatar_url, created_at, plan)
+		 VALUES(?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(github_id) DO UPDATE SET
+		   github_login = excluded.github_login,
+		   avatar_url = excluded.avatar_url`,
+		id, githubID, login, avatarURL, formatTime(now), "free")
+	if err != nil {
+		return nil, err
+	}
+	return scanUser(s.db.QueryRowContext(ctx,
+		`SELECT id, github_id, github_login, avatar_url, created_at, plan FROM users WHERE github_id = ?`, githubID))
+}
+
 func (s *SQLiteStore) UserByID(ctx context.Context, id string) (*User, error) {
 	return scanUser(s.db.QueryRowContext(ctx,
 		`SELECT id, github_id, github_login, avatar_url, created_at, plan FROM users WHERE id = ?`, id))
@@ -240,6 +260,25 @@ func scanAPIKey(row interface{ Scan(...any) error }) (*APIKey, error) {
 		k.RevokedAt = &t
 	}
 	return &k, nil
+}
+
+func (s *SQLiteStore) KeysForUser(ctx context.Context, userID string) ([]*APIKey, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, user_id, name, key_hash, key_prefix, scopes, rate_rps, rate_burst, created_at, last_used_at, revoked_at
+		 FROM api_keys WHERE user_id = ? ORDER BY created_at, id`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*APIKey
+	for rows.Next() {
+		k, err := scanAPIKey(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
 }
 
 func (s *SQLiteStore) UserByKeyHash(ctx context.Context, keyHash string) (*User, *APIKey, error) {
@@ -341,6 +380,81 @@ func (s *SQLiteStore) CreateServer(ctx context.Context, userID string, srv *Serv
 		out.ID, out.UserID, out.Name, out.Transport, out.URL, out.AuthType,
 		tokenEnc, userEnc, passEnc, string(headersJSON), out.TimeoutMS, string(filterJSON),
 		formatTime(now), formatTime(now))
+	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, ErrDuplicateServerName
+		}
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *SQLiteStore) UpdateServer(ctx context.Context, userID string, srv *Server) (*Server, error) {
+	if srv.Name == "" || srv.URL == "" {
+		return nil, errServerNameURLRequired
+	}
+	var createdStr string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT created_at FROM servers WHERE id = ? AND user_id = ?`, srv.ID, userID).Scan(&createdStr)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	createdAt, err := parseTime(createdStr)
+	if err != nil {
+		return nil, err
+	}
+	tokenEnc, err := Encrypt(s.encKey, []byte(srv.AuthToken))
+	if err != nil {
+		return nil, err
+	}
+	userEnc, err := Encrypt(s.encKey, []byte(srv.AuthUser))
+	if err != nil {
+		return nil, err
+	}
+	passEnc, err := Encrypt(s.encKey, []byte(srv.AuthPass))
+	if err != nil {
+		return nil, err
+	}
+	headers := srv.Headers
+	if headers == nil {
+		headers = map[string]string{}
+	}
+	headersJSON, err := json.Marshal(headers)
+	if err != nil {
+		return nil, err
+	}
+	filter := srv.ToolFilter
+	if filter == nil {
+		filter = []string{}
+	}
+	filterJSON, err := json.Marshal(filter)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	transport := srv.Transport
+	if transport == "" {
+		transport = "http"
+	}
+	timeout := srv.TimeoutMS
+	if timeout == 0 {
+		timeout = 10000
+	}
+	out := *srv
+	out.UserID, out.Transport, out.TimeoutMS = userID, transport, timeout
+	out.CreatedAt, out.UpdatedAt = createdAt, now
+	_, err = s.db.ExecContext(ctx,
+		`UPDATE servers
+		 SET name = ?, transport = ?, url = ?, auth_type = ?,
+		     auth_token_enc = ?, auth_user_enc = ?, auth_pass_enc = ?,
+		     headers = ?, timeout_ms = ?, tool_filter = ?, updated_at = ?
+		 WHERE id = ? AND user_id = ?`,
+		out.Name, out.Transport, out.URL, out.AuthType,
+		tokenEnc, userEnc, passEnc, string(headersJSON), out.TimeoutMS, string(filterJSON),
+		formatTime(now), out.ID, userID)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return nil, ErrDuplicateServerName

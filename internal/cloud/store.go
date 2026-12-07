@@ -105,9 +105,16 @@ type Session struct {
 // fixed times for last_used_at gaps, month rollover, and retention.
 type Store interface {
 	CreateUser(ctx context.Context, githubID int64, login, avatarURL string) (*User, error)
+	// UpsertUser returns the existing user for githubID (updating
+	// login and avatarURL while keeping the opaque ID), or creates
+	// one if githubID has not signed in before.
+	UpsertUser(ctx context.Context, githubID int64, login, avatarURL string) (*User, error)
 	UserByID(ctx context.Context, id string) (*User, error)
 
 	CreateAPIKey(ctx context.Context, userID, name string) (plaintext string, key *APIKey, err error)
+	// KeysForUser returns all API keys belonging to userID (hashes
+	// and prefixes only, never plaintext).
+	KeysForUser(ctx context.Context, userID string) ([]*APIKey, error)
 	RevokeAPIKey(ctx context.Context, userID, keyID string) error
 	// UserByKeyHash resolves a key by its SHA-256 hash. A revoked key
 	// is still returned (with RevokedAt set) so the caller can tell
@@ -119,6 +126,9 @@ type Store interface {
 	TouchKey(ctx context.Context, keyID string, at time.Time) error
 
 	CreateServer(ctx context.Context, userID string, srv *Server) (*Server, error)
+	// UpdateServer updates an existing server owned by userID,
+	// preserving ID and CreatedAt and encrypting credentials at rest.
+	UpdateServer(ctx context.Context, userID string, srv *Server) (*Server, error)
 	ServersForUser(ctx context.Context, userID string) ([]*Server, error)
 	// AllServers returns every registered server across all users,
 	// with credentials decrypted. The gateway's tenant refresh uses

@@ -1,0 +1,261 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/github"
+
+	"github.com/sunwen1983/mcpgate/internal/cloud"
+)
+
+const (
+	sessionCookieName    = "mgk_session"
+	oauthStateCookieName = "mgk_oauth_state"
+	defaultSessionTTL    = 7 * 24 * time.Hour
+	defaultDemoServerURL = "http://127.0.0.1:9000"
+	demoServerName       = "demo-echo"
+	maxJSONBodyBytes     = 64 * 1024
+)
+
+// Options configures the cloud control-plane HTTP server.
+type Options struct {
+	Logger *slog.Logger
+
+	// GitHub OAuth settings from env (MGK_GITHUB_CLIENT_ID,
+	// MGK_GITHUB_CLIENT_SECRET, MGK_OAUTH_CALLBACK_URL). Missing any
+	// value causes login/callback routes to fail closed with 503.
+	GitHubClientID     string
+	GitHubClientSecret string
+	OAuthCallbackURL   string
+	// OAuthEndpoint overrides github.Endpoint (used in tests).
+	OAuthEndpoint oauth2.Endpoint
+	// GitHubAPIBaseURL overrides https://api.github.com (used in tests).
+	GitHubAPIBaseURL string
+	// HTTPClient is used for OAuth exchanges, GitHub user lookups, and
+	// gateway reload pokes.
+	HTTPClient *http.Client
+
+	// Gateway reload poke endpoint and shared machine-local secret.
+	GatewayPokeURL     string
+	TenantReloadSecret string
+
+	// DemoServerURL is the operator-configured loopback URL for the
+	// one-click demo echo backend (default http://127.0.0.1:9000).
+	DemoServerURL string
+	// PublicBaseURL is the optional public gateway origin shown in the
+	// dashboard (e.g. https://mcpgate.fly.dev).
+	PublicBaseURL string
+
+	// SSRFLookup overrides DNS resolution in cloud.ValidateUpstreamURL.
+	SSRFLookup cloud.LookupFunc
+
+	SessionTTL          time.Duration
+	AuthRateLimitMax    int
+	AuthRateLimitWindow time.Duration
+
+	// Now overrides the clock (default time.Now).
+	Now func() time.Time
+}
+
+// Server is the mcpgate Cloud control plane HTTP handler.
+type Server struct {
+	store              cloud.Store
+	logger             *slog.Logger
+	oauthCfg           *oauth2.Config
+	githubAPIBaseURL   string
+	httpClient         *http.Client
+	gatewayPokeURL     string
+	tenantReloadSecret string
+	demoServerURL      string
+	publicBaseURL      string
+	ssrfLookup         cloud.LookupFunc
+	sessionTTL         time.Duration
+	authLimiter        *ipRateLimiter
+	now                func() time.Time
+	mux                *http.ServeMux
+}
+
+// NewServer constructs the control-plane HTTP handler backed by store.
+func NewServer(store cloud.Store, opts Options) *Server {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 10 * time.Second}
+	}
+	sessionTTL := opts.SessionTTL
+	if sessionTTL <= 0 {
+		sessionTTL = defaultSessionTTL
+	}
+	demoURL := opts.DemoServerURL
+	if demoURL == "" {
+		demoURL = defaultDemoServerURL
+	}
+	ghAPI := strings.TrimRight(opts.GitHubAPIBaseURL, "/")
+	if ghAPI == "" {
+		ghAPI = "https://api.github.com"
+	}
+
+	var oauthCfg *oauth2.Config
+	if opts.GitHubClientID != "" && opts.GitHubClientSecret != "" && opts.OAuthCallbackURL != "" {
+		ep := opts.OAuthEndpoint
+		if ep.AuthURL == "" && ep.TokenURL == "" {
+			ep = github.Endpoint
+		}
+		oauthCfg = &oauth2.Config{
+			ClientID:     opts.GitHubClientID,
+			ClientSecret: opts.GitHubClientSecret,
+			RedirectURL:  opts.OAuthCallbackURL,
+			Endpoint:     ep,
+			Scopes:       []string{"read:user"},
+		}
+	}
+
+	s := &Server{
+		store:              store,
+		logger:             logger,
+		oauthCfg:           oauthCfg,
+		githubAPIBaseURL:   ghAPI,
+		httpClient:         httpClient,
+		gatewayPokeURL:     opts.GatewayPokeURL,
+		tenantReloadSecret: opts.TenantReloadSecret,
+		demoServerURL:      demoURL,
+		publicBaseURL:      strings.TrimRight(opts.PublicBaseURL, "/"),
+		ssrfLookup:         opts.SSRFLookup,
+		sessionTTL:         sessionTTL,
+		authLimiter:        newIPRateLimiter(opts.AuthRateLimitMax, opts.AuthRateLimitWindow, nowFn),
+		now:                nowFn,
+		mux:                http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) registerRoutes() {
+	// Liveness probe (no auth, works even without OAuth env).
+	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+
+	// Login & OAuth routes.
+	s.mux.HandleFunc("GET /login", s.handleLoginPage)
+	s.mux.HandleFunc("GET /auth/github/login", s.handleGitHubLogin)
+	s.mux.HandleFunc("GET /auth/github/callback", s.handleGitHubCallback)
+	s.mux.HandleFunc("GET /auth/logout", s.handleLogout)
+	s.mux.HandleFunc("POST /auth/logout", s.handleLogout)
+
+	// Server-rendered dashboard (session required -> redirect to /login).
+	s.mux.HandleFunc("GET /{$}", s.handleDashboard)
+	s.mux.HandleFunc("GET /dashboard", s.handleDashboard)
+
+	// JSON API v1 (session required -> 401).
+	s.mux.HandleFunc("GET /api/v1/servers", s.requireAPISession(s.handleListServers))
+	s.mux.HandleFunc("POST /api/v1/servers", s.requireAPISession(s.handleCreateServer))
+	s.mux.HandleFunc("POST /api/v1/servers/demo", s.requireAPISession(s.handleCreateDemoServer))
+	s.mux.HandleFunc("PUT /api/v1/servers/{id}", s.requireAPISession(s.handleUpdateServer))
+	s.mux.HandleFunc("DELETE /api/v1/servers/{id}", s.requireAPISession(s.handleDeleteServer))
+
+	s.mux.HandleFunc("GET /api/v1/keys", s.requireAPISession(s.handleListKeys))
+	s.mux.HandleFunc("POST /api/v1/keys", s.requireAPISession(s.handleCreateKey))
+	s.mux.HandleFunc("POST /api/v1/keys/{id}/roll", s.requireAPISession(s.handleRollKey))
+	s.mux.HandleFunc("POST /api/v1/keys/{id}/revoke", s.requireAPISession(s.handleRevokeKey))
+
+	s.mux.HandleFunc("GET /api/v1/usage", s.requireAPISession(s.handleUsage))
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) authenticateSession(r *http.Request) (*cloud.User, *cloud.Session, bool) {
+	c, err := r.Cookie(sessionCookieName)
+	if err != nil || c.Value == "" {
+		return nil, nil, false
+	}
+	ctx := r.Context()
+	sess, err := s.store.SessionByID(ctx, c.Value)
+	if err != nil {
+		return nil, nil, false
+	}
+	if s.now().After(sess.ExpiresAt) {
+		_ = s.store.DeleteSession(ctx, sess.ID)
+		return nil, nil, false
+	}
+	user, err := s.store.UserByID(ctx, sess.UserID)
+	if err != nil {
+		return nil, nil, false
+	}
+	return user, sess, true
+}
+
+func (s *Server) requireAPISession(next func(http.ResponseWriter, *http.Request, *cloud.User)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		user, _, ok := s.authenticateSession(r)
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		next(w, r, user)
+	}
+}
+
+// pokeGateway notifies the local gateway to refresh its tenant registry.
+// Failure is logged and non-fatal: the gateway's 60s poll is the backstop.
+// The reload secret is never logged.
+func (s *Server) pokeGateway(ctx context.Context) {
+	if s.gatewayPokeURL == "" || s.tenantReloadSecret == "" {
+		return
+	}
+	pokeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(pokeCtx, http.MethodPost, s.gatewayPokeURL, nil)
+	if err != nil {
+		s.logger.Warn("gateway reload poke request build failed", "error", err)
+		return
+	}
+	req.Header.Set("X-Tenant-Reload-Secret", s.tenantReloadSecret)
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		s.logger.Warn("gateway reload poke failed", "error", err)
+		return
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode >= 400 {
+		s.logger.Warn("gateway reload poke returned error status", "status", resp.StatusCode)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	return nil
+}
