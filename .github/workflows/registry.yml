@@ -1,0 +1,91 @@
+name: MCP Registry
+
+on:
+  workflow_run:
+    workflows: ["Docker"]
+    types:
+      - completed
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.3.2); defaults to the selected ref if it is a tag"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      startsWith(github.event.workflow_run.head_branch, 'v'))
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || (inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.sha) }}
+
+      - name: Verify release tag matches server.json
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            TAG="$HEAD_BRANCH"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          else
+            echo "::error::Manual dispatch requires running from a release tag or providing the 'tag' input (e.g. v0.3.2)."
+            exit 1
+          fi
+
+          SEMVER_RE='^v[0-9]+\.[0-9]+\.[0-9]+([-.+].+)?$'
+          if [[ ! "$TAG" =~ $SEMVER_RE ]]; then
+            echo "::error::Ref '${TAG}' is not a valid semver release tag (expected vX.Y.Z)."
+            exit 1
+          fi
+
+          TAG_VERSION="${TAG#v}"
+          MANIFEST_VERSION="$(jq -er '.version' server.json)"
+          if [ "$TAG_VERSION" != "$MANIFEST_VERSION" ]; then
+            echo "::error::Version mismatch: tag '${TAG}' (${TAG_VERSION}) != server.json version '${MANIFEST_VERSION}'."
+            exit 1
+          fi
+
+          echo "Verified tag ${TAG} matches server.json version ${MANIFEST_VERSION}."
+
+      - name: Install mcp-publisher
+        env:
+          MCP_PUBLISHER_VERSION: "1.8.23"
+        run: |
+          set -euo pipefail
+          BASE_URL="https://github.com/modelcontextprotocol/registry/releases/download/v${MCP_PUBLISHER_VERSION}"
+          TARBALL="mcp-publisher_linux_amd64.tar.gz"
+          CHECKSUMS="registry_${MCP_PUBLISHER_VERSION}_checksums.txt"
+
+          curl -fsSL -o "${TARBALL}" "${BASE_URL}/${TARBALL}"
+          curl -fsSL -o "${CHECKSUMS}" "${BASE_URL}/${CHECKSUMS}"
+
+          grep -E "  ${TARBALL//./\\.}\$" "${CHECKSUMS}" | sha256sum -c -
+          tar -xzf "${TARBALL}" mcp-publisher
+          rm -f "${TARBALL}" "${CHECKSUMS}"
+          chmod +x ./mcp-publisher
+          ./mcp-publisher --version
+
+      - name: Log in to MCP Registry via OIDC
+        run: ./mcp-publisher login github-oidc
+
+      - name: Validate server.json
+        run: ./mcp-publisher validate server.json
+
+      - name: Publish to MCP Registry
+        run: ./mcp-publisher publish server.json
