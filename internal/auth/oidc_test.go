@@ -93,8 +93,17 @@ func TestVerifyRejects(t *testing.T) {
 
 	tampered := idp.Sign(t, "key-1", idp.Claims("mcpgate-test", nil))
 	parts := strings.Split(tampered, ".")
-	// Flip a character in the signature part.
-	parts[2] = "A" + parts[2][1:]
+	// Flip a character in the signature part. The replacement must
+	// differ from the original: a signature whose first base64
+	// character is already "A" would make replacing it with "A" a
+	// no-op, leaving a valid token that Verify correctly accepts
+	// (about 1 in 64 fresh signatures — the flake behind the
+	// 2026-12-07 CI failure on this test).
+	repl := byte('A')
+	if parts[2][0] == 'A' {
+		repl = 'B'
+	}
+	parts[2] = string(repl) + parts[2][1:]
 	tampered = strings.Join(parts, ".")
 
 	// Manually crafted tokens: {"alg":"none"} and {"alg":"HS256"}.
