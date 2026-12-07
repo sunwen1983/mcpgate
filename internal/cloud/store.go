@@ -9,6 +9,11 @@ import (
 	"time"
 )
 
+// FreeTierMonthlyQuota is the free tier's tools/call allowance per
+// user per calendar month (spec §3 decision, confirmed 2026-12-03).
+// tools/list never counts toward it.
+const FreeTierMonthlyQuota = 10000
+
 // Sentinel errors returned by Store methods.
 var (
 	// ErrNotFound is returned when the requested row does not exist.
@@ -129,6 +134,11 @@ type Store interface {
 	// QuotaForUser returns the user's tools/call total for the
 	// calendar month containing month.
 	QuotaForUser(ctx context.Context, userID string, month time.Time) (int64, error)
+	// UsageDay reads one usage_daily row back (calls, listCalls,
+	// errors, totalMS). A day with no rows reads as zeros, not an
+	// error. The gateway's usage tests and the Slice 4 dashboard
+	// read through this; quota itself goes through QuotaForUser.
+	UsageDay(ctx context.Context, userID, serverID string, day time.Time) (calls, listCalls, errors int, totalMS int64, err error)
 	// PruneUsage deletes usage_daily rows older than olderThan and
 	// returns how many rows were removed (90-day retention).
 	PruneUsage(ctx context.Context, olderThan time.Time) (int64, error)

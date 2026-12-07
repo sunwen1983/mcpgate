@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/sunwen1983/mcpgate/internal/backend"
+	"github.com/sunwen1983/mcpgate/internal/cloud"
 	"github.com/sunwen1983/mcpgate/internal/config"
 )
 
@@ -995,5 +997,47 @@ func TestStdioBackendDropsChildOnOversizeLine(t *testing.T) {
 	}
 	if resp.Error != nil {
 		t.Fatalf("Call 2: rpc error: %v", resp.Error)
+	}
+}
+
+// TestHTTPBackendDialContext is the Slice 3 SSRF dial-time bullet: a
+// backend built with a guard DialContext cannot dial a loopback
+// address, while the same backend without one dials it fine — the
+// guard is opt-in per backend, never applied to the OSS YAML path.
+func TestHTTPBackendDialContext(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(backend.Response{
+			JSONRPC: "2.0", ID: 1,
+			Result: map[string]any{"tools": []any{}},
+		})
+	}))
+	defer srv.Close()
+
+	// No guard: the default transport dials the loopback test server.
+	plain, err := backend.New(config.Backend{
+		Name: "local", Transport: "http", URL: srv.URL,
+		Timeout: config.Duration(5 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("New without DialContext: %v", err)
+	}
+	if _, err := plain.Call(context.Background(), &backend.Request{JSONRPC: "2.0", ID: 1, Method: "tools/list"}); err != nil {
+		t.Fatalf("Call without guard: %v", err)
+	}
+
+	// With the SSRF guard, the same loopback URL is rejected at dial
+	// time — the request never reaches the server.
+	guard := cloud.NewSSRFResolver(nil, false)
+	guarded, err := backend.New(config.Backend{
+		Name: "local", Transport: "http", URL: srv.URL,
+		Timeout:     config.Duration(5 * time.Second),
+		DialContext: guard.DialContext,
+	})
+	if err != nil {
+		t.Fatalf("New with DialContext: %v", err)
+	}
+	if _, err := guarded.Call(context.Background(), &backend.Request{JSONRPC: "2.0", ID: 1, Method: "tools/list"}); !errors.Is(err, cloud.ErrSSRFBlocked) {
+		t.Fatalf("Call with guard err = %v, want ErrSSRFBlocked", err)
 	}
 }

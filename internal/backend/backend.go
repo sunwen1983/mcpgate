@@ -413,11 +413,19 @@ type httpBackend struct {
 }
 
 func newHTTPBackend(cfg config.Backend) *httpBackend {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if cfg.DialContext != nil {
+		// Set by the gateway for tenant backends: the SSRF guard
+		// (internal/cloud) resolves the hostname and dials the
+		// resolved public IP directly. OSS YAML backends never set
+		// it, so they keep the default dialer.
+		transport.DialContext = cfg.DialContext
+	}
 	return &httpBackend{
 		name:    cfg.Name,
 		cfg:     cfg,
 		timeout: timeout(cfg),
-		client:  &http.Client{},
+		client:  &http.Client{Transport: transport},
 	}
 }
 

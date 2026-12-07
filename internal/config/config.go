@@ -3,6 +3,7 @@ package config
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
@@ -296,6 +297,11 @@ type Backend struct {
 	// HealthCheck configures active health probing for this backend.
 	// A zero Interval disables probing.
 	HealthCheck HealthCheckConfig `yaml:"health_check"`
+	// DialContext overrides the dialer used by http backends. It is
+	// never set from YAML (yaml:"-"): the gateway sets it
+	// programmatically for tenant backends to enforce the SSRF guard
+	// (internal/cloud). Nil means the default transport dialer.
+	DialContext func(ctx context.Context, network, address string) (net.Conn, error) `yaml:"-"`
 }
 
 // APIKey is one client credential. The Key itself is never logged; only

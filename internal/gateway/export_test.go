@@ -3,6 +3,7 @@ package gateway
 // Test hooks. This file is compiled only under `go test`.
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"net/http/httptest"
@@ -91,4 +92,14 @@ func NewTestGatewayWithConfigPath(t *testing.T, cfg *config.Config, factory func
 	}
 	t.Cleanup(g.Close)
 	return g
+}
+
+// FlushUsageForTest drains the gateway's usage buffer into the store,
+// so tests can assert on persisted rows without waiting for the
+// flush interval. It is a no-op in OSS mode (no recorder).
+func (g *Gateway) FlushUsageForTest(ctx context.Context) error {
+	if g.usageRecorder == nil {
+		return nil
+	}
+	return g.usageRecorder.flush(ctx)
 }
