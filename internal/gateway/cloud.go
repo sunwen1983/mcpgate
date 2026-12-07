@@ -64,6 +64,25 @@ type CloudOptions struct {
 	// from the store as a backstop. Zero means the 60s default;
 	// negative disables the poll (the poke endpoint still works).
 	ReloadPollInterval time.Duration
+	// SSRFLookup resolves upstream hostnames for the SSRF guard. Nil
+	// means the default resolver. Tests inject a fake table.
+	SSRFLookup cloud.LookupFunc
+	// UsageFlushInterval is how often buffered usage is flushed to
+	// the store. Zero means the 10s default; negative disables the
+	// timer (the call-count trigger and Close still flush).
+	UsageFlushInterval time.Duration
+	// UsageFlushMaxCalls flushes as soon as this many tools/call
+	// are buffered. Zero means the 1,000 default; negative disables
+	// the count trigger.
+	UsageFlushMaxCalls int
+	// AllowLoopbackUpstreams permits loopback upstreams
+	// (127.0.0.0/8, ::1) in the SSRF guard. Off by default: tenant
+	// servers must be public. The operator enables it only for the
+	// localhost demo server (Slice 4) and for local test stubs that
+	// serve real HTTP backends on 127.0.0.1. It never permits RFC
+	// 1918, CGNAT, or link-local addresses. Slice 4 may replace
+	// this gateway-wide knob with a per-server demo flag.
+	AllowLoopbackUpstreams bool
 }
 
 // cloudSetup bundles the store and options for the shared constructor.
@@ -150,11 +169,12 @@ func (g *Gateway) snapshotTenant(userID, serverName string) (backendSnapshot, bo
 		return backendSnapshot{}, false
 	}
 	return backendSnapshot{
-		cfg:     st.cfg,
-		backend: st.backend,
-		breaker: st.breaker,
-		cache:   st.cache,
-		health:  st.health,
+		cfg:      st.cfg,
+		backend:  st.backend,
+		breaker:  st.breaker,
+		cache:    st.cache,
+		health:   st.health,
+		serverID: st.serverID,
 	}, true
 }
 
@@ -244,6 +264,16 @@ func (g *Gateway) refreshTenants(ctx context.Context) (int, error) {
 				"tenant", srv.UserID, "server", srv.Name, "auth_type", srv.AuthType)
 			continue
 		}
+		// SSRF guard (Slice 3): a URL whose host is not public is
+		// skipped with a warning, like any other bad server — one
+		// bad server must not break the refresh or other tenants.
+		// A DNS failure fails open here; the dial-time guard
+		// (DialContext, below) re-checks at connection time.
+		if err := g.ssrfResolver.ValidateURL(ctx, srv.URL); err != nil {
+			g.logger.Warn("tenant server skipped: SSRF guard rejected URL",
+				"tenant", srv.UserID, "server", srv.Name, "error", err)
+			continue
+		}
 		desired[tenantKey{userID: srv.UserID, server: srv.Name}] = srv
 	}
 	// Build clients for new/changed servers outside the lock.
@@ -251,7 +281,12 @@ func (g *Gateway) refreshTenants(ctx context.Context) (int, error) {
 	toBuild := make(map[tenantKey]config.Backend, len(desired))
 	for k, srv := range desired {
 		if fp, ok := g.tenantFingerprints[k]; !ok || fp != tenantFingerprint(srv) {
-			toBuild[k] = tenantBackendConfig(srv)
+			bcfg := tenantBackendConfig(srv)
+			// Dial-time SSRF guard: the backend dials the resolved
+			// public IP directly, so a DNS rebinding between this
+			// refresh and the connection cannot redirect it.
+			bcfg.DialContext = g.ssrfResolver.DialContext
+			toBuild[k] = bcfg
 		}
 	}
 	g.mu.RUnlock()
@@ -289,10 +324,11 @@ func (g *Gateway) refreshTenants(ctx context.Context) (int, error) {
 	for k, be := range built {
 		srv := desired[k]
 		st := &backendState{
-			cfg:     toBuild[k],
-			backend: be,
-			breaker: breaker.New(tenantBreakerThreshold, tenantBreakerCooldown),
-			cache:   g.newCacheStore(),
+			cfg:      toBuild[k],
+			backend:  be,
+			breaker:  breaker.New(tenantBreakerThreshold, tenantBreakerCooldown),
+			cache:    g.newCacheStore(),
+			serverID: srv.ID,
 		}
 		g.tenantBackends[k] = st
 		g.tenantFingerprints[k] = tenantFingerprint(srv)

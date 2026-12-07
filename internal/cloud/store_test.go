@@ -265,6 +265,25 @@ func runStoreSuite(t *testing.T, open func(t *testing.T) Store) {
 		if calls != 8 {
 			t.Fatalf("December quota = %d calls, want 8 (tools/list excluded)", calls)
 		}
+		// UsageDay reads the exact row back: calls, list calls,
+		// errors, and total ms aggregate across flushes.
+		gotCalls, gotLists, gotErrs, gotMS, err := s.UsageDay(ctx, u.ID, srv.ID, dec5)
+		if err != nil {
+			t.Fatalf("UsageDay: %v", err)
+		}
+		if gotCalls != 8 || gotLists != 3 || gotErrs != 3 || gotMS != 200 {
+			t.Fatalf("UsageDay(dec5) = (%d, %d, %d, %d), want (8, 3, 3, 200)",
+				gotCalls, gotLists, gotErrs, gotMS)
+		}
+		// A day with no rows reads back as zeros, not an error.
+		gotCalls, gotLists, gotErrs, gotMS, err = s.UsageDay(ctx, u.ID, srv.ID, dec6)
+		if err != nil {
+			t.Fatalf("UsageDay(empty day): %v", err)
+		}
+		if gotCalls != 0 || gotLists != 0 || gotErrs != 0 || gotMS != 0 {
+			t.Fatalf("UsageDay(dec6) = (%d, %d, %d, %d), want zeros",
+				gotCalls, gotLists, gotErrs, gotMS)
+		}
 		// Month rollover resets the counter.
 		if err := s.RecordUsage(ctx, u.ID, srv.ID, nov15, 100, 0, 0, 0); err != nil {
 			t.Fatalf("RecordUsage: %v", err)

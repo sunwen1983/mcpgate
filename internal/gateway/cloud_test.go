@@ -397,6 +397,10 @@ func TestCloudRestartRereads(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	cfg := &config.Config{Listen: ":0", DefaultRateLimit: config.RateLimit{Rate: 100, Burst: 100}}
 	opts := cloudTestOpts()
+	// The stub serves on 127.0.0.1, which the SSRF guard rejects by
+	// default. This test deliberately runs a real local backend, so
+	// it opts into the loopback exemption (operator-only knob).
+	opts.AllowLoopbackUpstreams = true
 
 	// First gateway: loads the tenants at startup.
 	store1, err := cloud.Open(path, testCloudEncKey)

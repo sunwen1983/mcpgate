@@ -471,6 +471,15 @@ func (s *SQLiteStore) QuotaForUser(ctx context.Context, userID string, month tim
 	return total, err
 }
 
+func (s *SQLiteStore) UsageDay(ctx context.Context, userID, serverID string, day time.Time) (calls, listCalls, errors int, totalMS int64, err error) {
+	err = s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(calls), 0), COALESCE(SUM(list_calls), 0),
+		        COALESCE(SUM(errors), 0), COALESCE(SUM(total_ms), 0)
+		   FROM usage_daily WHERE user_id = ? AND server_id = ? AND day = ?`,
+		userID, serverID, formatDay(day)).Scan(&calls, &listCalls, &errors, &totalMS)
+	return calls, listCalls, errors, totalMS, err
+}
+
 func (s *SQLiteStore) PruneUsage(ctx context.Context, olderThan time.Time) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM usage_daily WHERE day < ?`, formatDay(olderThan))
 	if err != nil {

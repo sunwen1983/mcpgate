@@ -329,6 +329,16 @@ func (m *MemStore) QuotaForUser(ctx context.Context, userID string, month time.T
 	return total, nil
 }
 
+func (m *MemStore) UsageDay(ctx context.Context, userID, serverID string, day time.Time) (calls, listCalls, errors int, totalMS int64, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	row, ok := m.usage[usageKey{userID, serverID, formatDay(day)}]
+	if !ok {
+		return 0, 0, 0, 0, nil
+	}
+	return row.calls, row.listCalls, row.errors, row.totalMS, nil
+}
+
 func (m *MemStore) PruneUsage(ctx context.Context, olderThan time.Time) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
