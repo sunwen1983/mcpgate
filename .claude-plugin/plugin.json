@@ -1,0 +1,21 @@
+{
+  "name": "mcpgate",
+  "version": "0.3.0",
+  "description": "Production gateway for MCP servers: API-key auth, rate limiting, caching, metrics.",
+  "author": {
+    "name": "Wen Sun",
+    "url": "https://github.com/sunwen1983"
+  },
+  "homepage": "https://github.com/sunwen1983/mcpgate",
+  "repository": "https://github.com/sunwen1983/mcpgate",
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "gateway",
+    "proxy",
+    "auth",
+    "rate-limit",
+    "cache",
+    "metrics"
+  ]
+}
