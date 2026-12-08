@@ -47,7 +47,27 @@ const defaultTenantPollInterval = 60 * time.Second
 const (
 	tenantBreakerThreshold = 5
 	tenantBreakerCooldown  = 30 * time.Second
+
+	// Built-in loopback demo server (matches cmd/cloud's demoServerName
+	// and defaultDemoServerURL). Only this exact server name + loopback
+	// URL is permitted through the SSRF guard without enabling loopback
+	// upstreams globally.
+	demoEchoServerName = "demo-echo"
+	demoEchoServerURL  = "http://127.0.0.1:9000"
+	demoEchoDialAddr   = "127.0.0.1:9000"
 )
+
+func isDemoEchoServer(srv *cloud.Server) bool {
+	return srv != nil && srv.Name == demoEchoServerName && srv.URL == demoEchoServerURL
+}
+
+func demoEchoDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if addr != demoEchoDialAddr {
+		return nil, cloud.ErrSSRFBlocked
+	}
+	var d net.Dialer
+	return d.DialContext(ctx, network, demoEchoDialAddr)
+}
 
 // CloudOptions carries the knobs for tenant mode.
 type CloudOptions struct {
@@ -276,10 +296,14 @@ func (g *Gateway) refreshTenants(ctx context.Context, trigger string) (int, erro
 		// bad server must not break the refresh or other tenants.
 		// A DNS failure fails open here; the dial-time guard
 		// (DialContext, below) re-checks at connection time.
-		if err := g.ssrfResolver.ValidateURL(ctx, srv.URL); err != nil {
-			g.logger.Warn("tenant server skipped: SSRF guard rejected URL",
-				"tenant", srv.UserID, "server", srv.Name, "error", err)
-			continue
+		// Exception: the built-in loopback demo-echo server is
+		// permitted only for its exact name and 127.0.0.1:9000 URL.
+		if !isDemoEchoServer(srv) {
+			if err := g.ssrfResolver.ValidateURL(ctx, srv.URL); err != nil {
+				g.logger.Warn("tenant server skipped: SSRF guard rejected URL",
+					"tenant", srv.UserID, "server", srv.Name, "error", err)
+				continue
+			}
 		}
 		desired[tenantKey{userID: srv.UserID, server: srv.Name}] = srv
 	}
@@ -291,8 +315,14 @@ func (g *Gateway) refreshTenants(ctx context.Context, trigger string) (int, erro
 			bcfg := tenantBackendConfig(srv)
 			// Dial-time SSRF guard: the backend dials the resolved
 			// public IP directly, so a DNS rebinding between this
-			// refresh and the connection cannot redirect it.
-			bcfg.DialContext = g.ssrfResolver.DialContext
+			// refresh and the connection cannot redirect it. For
+			// the built-in demo-echo server, pin dialing strictly to
+			// 127.0.0.1:9000 so no other loopback port is reachable.
+			if isDemoEchoServer(srv) {
+				bcfg.DialContext = demoEchoDialContext
+			} else {
+				bcfg.DialContext = g.ssrfResolver.DialContext
+			}
 			toBuild[k] = bcfg
 		}
 	}

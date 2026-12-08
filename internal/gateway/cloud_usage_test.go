@@ -937,3 +937,36 @@ func TestCloudUsageSSE502AndJSONRPCError(t *testing.T) {
 		t.Fatalf("key_usage_daily after SSE 502 + SSE 200 rpc_error = %+v, want calls=2 errors=2 http_5xx=1", krow)
 	}
 }
+
+// TestCloudSSRFAllowsOnlyDemoEchoLoopback verifies that the built-in
+// demo-echo server at http://127.0.0.1:9000 is allowed through the SSRF
+// guard, while other loopback URLs or server names remain rejected.
+func TestCloudSSRFAllowsOnlyDemoEchoLoopback(t *testing.T) {
+	f := newCloudFixture(t, cloudTestOpts())
+	userA, keyA := f.addUser(t, 1, "alice")
+	userB, keyB := f.addUser(t, 2, "bob")
+
+	f.addServer(t, userA, "demo-echo", "http://127.0.0.1:9000", "echo")
+	if _, err := f.store.CreateServer(context.Background(), userA, &cloud.Server{
+		Name:      "not-demo",
+		Transport: "http",
+		URL:       "http://127.0.0.1:9000",
+		TimeoutMS: 5000,
+	}); err != nil {
+		t.Fatalf("CreateServer(not-demo): %v", err)
+	}
+	f.addServer(t, userB, "demo-echo", "http://127.0.0.1:8080", "admin")
+
+	if status := f.poke(t, "reload-secret-123"); status != http.StatusOK {
+		t.Fatalf("poke = %d, want 200", status)
+	}
+	if status, tools := f.listTools(t, keyA, userA, "demo-echo"); status != http.StatusOK || len(tools) != 1 || tools[0] != "echo" {
+		t.Fatalf("demo-echo list = %d %v, want 200 [echo]", status, tools)
+	}
+	if status, _, _ := post(t, f.srv, "/mcp/"+userA+"/not-demo", keyA, listBody); status != http.StatusNotFound {
+		t.Fatalf("not-demo loopback status = %d, want 404 (SSRF rejected)", status)
+	}
+	if status, _, _ := post(t, f.srv, "/mcp/"+userB+"/demo-echo", keyB, listBody); status != http.StatusNotFound {
+		t.Fatalf("demo-echo wrong port status = %d, want 404 (SSRF rejected)", status)
+	}
+}

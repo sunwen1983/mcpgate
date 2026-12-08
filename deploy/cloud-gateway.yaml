@@ -1,0 +1,7 @@
+# Minimal gateway configuration for mcpgate Cloud (tenant mode).
+# API keys and upstream MCP servers come from the shared SQLite tenant store (-cloud).
+listen: ":8080"
+
+default_rate_limit:
+  requests_per_second: 10
+  burst: 20

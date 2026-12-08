@@ -1,0 +1,67 @@
+# fly.io deployment configuration for mcpgate Cloud (M1).
+# Single shared-cpu-1x 256MB Machine, no volume (SQLite lives on Machine rootfs;
+# loss on redeploy is accepted and disclosed for M1), free shared IPv4 + IPv6.
+# Public ports:
+#   - 80 (redirect) / 443 (HTTPS) -> control plane (:8081)
+#   - 8080 (HTTPS, TLS SNI)       -> gateway (:8080); /admin/tenants/* is loopback-only
+# Echo backend runs strictly on 127.0.0.1:9000 with no public mapping.
+
+app = "mcpgate-cloud"
+primary_region = "sjc"
+
+[build]
+  dockerfile = "Dockerfile.cloud"
+
+[env]
+  MGK_DB_PATH = "/data/tenants.db"
+  MGK_PUBLIC_BASE_URL = "https://mcpgate-cloud.fly.dev"
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory = "256mb"
+
+# Control plane (cmd/cloud, :8081) on standard HTTPS (443) + HTTP->HTTPS redirect (80).
+[[services]]
+  protocol = "tcp"
+  internal_port = 8081
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 80
+    handlers = ["http"]
+    force_https = true
+
+  [[services.ports]]
+    port = 443
+    handlers = ["tls", "http"]
+
+  [[services.http_checks]]
+    interval = "15s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "get"
+    path = "/healthz"
+
+# Cloud-mode MCP gateway (cmd/mcpgate -cloud, :8080) over HTTPS on :8080.
+# Using the tls+http handler allows routing over the free shared IPv4 via SNI.
+# Gateway /admin/tenants/{reload,health} enforces loopback RemoteAddr (403 externally).
+[[services]]
+  protocol = "tcp"
+  internal_port = 8080
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 8080
+    handlers = ["tls", "http"]
+
+  [[services.http_checks]]
+    interval = "15s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "get"
+    path = "/healthz"
