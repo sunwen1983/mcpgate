@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -99,25 +100,30 @@ func newTestFixture(t *testing.T, configureOAuth bool) *testFixture {
 	}))
 	t.Cleanup(f.ghSrv.Close)
 
-	// Local stub standing in for the gateway's POST /admin/tenants/reload.
+	// Local stub standing in for the gateway's /admin/tenants/{reload,health}.
 	f.pokeSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/admin/tenants/reload" {
-			http.Error(w, "unexpected poke", http.StatusBadRequest)
-			return
-		}
 		if r.Header.Get("X-Tenant-Reload-Secret") != "reload-secret-xyz" {
 			http.Error(w, "bad secret", http.StatusUnauthorized)
 			return
 		}
-		f.pokeCount.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok","tenant_backends":1}`))
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/admin/tenants/reload":
+			f.pokeCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok","tenant_backends":1}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/tenants/health":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"as_of":"2026-12-07T15:00:00Z","tenant_backends":0,"servers":[]}`))
+		default:
+			http.Error(w, "unexpected gateway admin request", http.StatusBadRequest)
+		}
 	}))
 	t.Cleanup(f.pokeSrv.Close)
 
 	opts := Options{
 		Logger:             slog.New(slog.NewJSONHandler(f.logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		GatewayPokeURL:     f.pokeSrv.URL + "/admin/tenants/reload",
+		GatewayHealthURL:   f.pokeSrv.URL + "/admin/tenants/health",
 		TenantReloadSecret: "reload-secret-xyz",
 		SSRFLookup:         fakeLookup,
 		HTTPClient:         f.ghSrv.Client(),
@@ -354,6 +360,10 @@ func TestSessionRequiredOnEveryAPAndDashboardRoute(t *testing.T) {
 		{http.MethodPost, "/api/v1/keys/k_12345678/roll"},
 		{http.MethodPost, "/api/v1/keys/k_12345678/revoke"},
 		{http.MethodGet, "/api/v1/usage"},
+		{http.MethodGet, "/api/v1/usage/servers"},
+		{http.MethodGet, "/api/v1/usage/keys"},
+		{http.MethodGet, "/api/v1/alerts"},
+		{http.MethodPost, "/api/v1/alerts/al_12345678/ack"},
 	}
 
 	// Create an expired session to test expiry rejection too.
@@ -741,6 +751,275 @@ func TestUsageEndpointMatchesUsageDayAndQuota(t *testing.T) {
 	}
 }
 
+func TestUsageQuotaPositionSnapshot(t *testing.T) {
+	f := newTestFixture(t, true)
+	f.now = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	u, cookie := f.createSessionCookie(t, 3101, "quota-user")
+
+	ctx := context.Background()
+	srv, err := f.store.CreateServer(ctx, u.ID, &cloud.Server{Name: "alpha", URL: "https://public.example.com/a"})
+	if err != nil {
+		t.Fatalf("CreateServer: %v", err)
+	}
+	if err := f.store.RecordUsage(ctx, u.ID, srv.ID, f.now, 8000, 12, 3, 4500); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+
+	rr := doReq(f.srv, http.MethodGet, "/api/v1/usage", "", cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/usage status = %d, body=%q", rr.Code, rr.Body.String())
+	}
+
+	var resp struct {
+		AsOf  string `json:"as_of"`
+		Month struct {
+			Quota       int64   `json:"quota"`
+			Used        int64   `json:"used"`
+			Remaining   int64   `json:"remaining"`
+			PercentUsed float64 `json:"percent_used"`
+			Status      string  `json:"status"`
+			ResetAt     string  `json:"reset_at"`
+		} `json:"month"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode usage: %v", err)
+	}
+	if resp.AsOf != "2026-12-15T10:00:00Z" {
+		t.Fatalf("as_of = %q, want %q", resp.AsOf, "2026-12-15T10:00:00Z")
+	}
+	if resp.Month.Quota != cloud.FreeTierMonthlyQuota || resp.Month.Used != 8000 {
+		t.Fatalf("month quota/used = %d/%d, want %d/8000", resp.Month.Quota, resp.Month.Used, cloud.FreeTierMonthlyQuota)
+	}
+	if resp.Month.Remaining != 2000 {
+		t.Fatalf("month.remaining = %d, want 2000", resp.Month.Remaining)
+	}
+	if resp.Month.PercentUsed != 80.0 {
+		t.Fatalf("month.percent_used = %v, want 80.0", resp.Month.PercentUsed)
+	}
+	if resp.Month.Status != "warning" {
+		t.Fatalf("month.status = %q, want %q", resp.Month.Status, "warning")
+	}
+	if resp.Month.ResetAt != "2027-01-01T00:00:00Z" {
+		t.Fatalf("month.reset_at = %q, want %q", resp.Month.ResetAt, "2027-01-01T00:00:00Z")
+	}
+}
+
+func TestUsageQuotaStatusThresholds(t *testing.T) {
+	// Verify shared threshold constants exist in internal/cloud with spec values.
+	if cloud.QuotaWarnPercent != 80 || cloud.QuotaExhaustedPercent != 100 {
+		t.Fatalf("quota constants = (%d, %d), want (80, 100)", cloud.QuotaWarnPercent, cloud.QuotaExhaustedPercent)
+	}
+
+	cases := []struct {
+		name            string
+		used            int
+		wantRemaining   int64
+		wantPercentUsed float64
+		wantStatus      string
+	}{
+		{name: "zero", used: 0, wantRemaining: 10000, wantPercentUsed: 0.0, wantStatus: "ok"},
+		{name: "just_below_warn", used: 7999, wantRemaining: 2001, wantPercentUsed: 80.0, wantStatus: "ok"},
+		{name: "at_warn", used: 8000, wantRemaining: 2000, wantPercentUsed: 80.0, wantStatus: "warning"},
+		{name: "just_below_exhausted", used: 9999, wantRemaining: 1, wantPercentUsed: 100.0, wantStatus: "warning"},
+		{name: "at_exhausted", used: 10000, wantRemaining: 0, wantPercentUsed: 100.0, wantStatus: "exhausted"},
+		{name: "over_quota_flush_window", used: 10050, wantRemaining: 0, wantPercentUsed: 100.5, wantStatus: "exhausted"},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTestFixture(t, true)
+			f.now = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+			u, cookie := f.createSessionCookie(t, int64(3200+i), "u-"+tc.name)
+
+			ctx := context.Background()
+			srv, err := f.store.CreateServer(ctx, u.ID, &cloud.Server{Name: "alpha", URL: "https://public.example.com/a"})
+			if err != nil {
+				t.Fatalf("CreateServer: %v", err)
+			}
+			if tc.used > 0 {
+				if err := f.store.RecordUsage(ctx, u.ID, srv.ID, f.now, tc.used, 0, 0, 0); err != nil {
+					t.Fatalf("RecordUsage: %v", err)
+				}
+			}
+
+			rr := doReq(f.srv, http.MethodGet, "/api/v1/usage", "", cookie)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("GET /api/v1/usage status = %d, body=%q", rr.Code, rr.Body.String())
+			}
+
+			var resp struct {
+				Month struct {
+					Used        int64   `json:"used"`
+					Remaining   int64   `json:"remaining"`
+					PercentUsed float64 `json:"percent_used"`
+					Status      string  `json:"status"`
+				} `json:"month"`
+			}
+			if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode usage: %v", err)
+			}
+			if resp.Month.Used != int64(tc.used) {
+				t.Errorf("used = %d, want %d", resp.Month.Used, tc.used)
+			}
+			if resp.Month.Remaining != tc.wantRemaining {
+				t.Errorf("remaining = %d, want %d", resp.Month.Remaining, tc.wantRemaining)
+			}
+			if resp.Month.PercentUsed != tc.wantPercentUsed {
+				t.Errorf("percent_used = %v, want %v", resp.Month.PercentUsed, tc.wantPercentUsed)
+			}
+			if resp.Month.Status != tc.wantStatus {
+				t.Errorf("status = %q, want %q", resp.Month.Status, tc.wantStatus)
+			}
+		})
+	}
+}
+
+func TestUsageMonthRolloverResetAtAndUsed(t *testing.T) {
+	f := newTestFixture(t, true)
+	f.now = time.Date(2026, 12, 31, 23, 59, 59, 0, time.UTC)
+	u, cookie := f.createSessionCookie(t, 3301, "rollover-user")
+
+	ctx := context.Background()
+	srv, err := f.store.CreateServer(ctx, u.ID, &cloud.Server{Name: "alpha", URL: "https://public.example.com/a"})
+	if err != nil {
+		t.Fatalf("CreateServer: %v", err)
+	}
+	if err := f.store.RecordUsage(ctx, u.ID, srv.ID, time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC), 8500, 0, 0, 100); err != nil {
+		t.Fatalf("RecordUsage Dec: %v", err)
+	}
+	if err := f.store.RecordUsage(ctx, u.ID, srv.ID, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), 120, 0, 0, 50); err != nil {
+		t.Fatalf("RecordUsage Jan: %v", err)
+	}
+
+	type usageResp struct {
+		AsOf  string `json:"as_of"`
+		Month struct {
+			Month       string  `json:"month"`
+			Used        int64   `json:"used"`
+			Remaining   int64   `json:"remaining"`
+			PercentUsed float64 `json:"percent_used"`
+			Status      string  `json:"status"`
+			ResetAt     string  `json:"reset_at"`
+		} `json:"month"`
+	}
+
+	// One second before UTC year/month rollover.
+	rrDec := doReq(f.srv, http.MethodGet, "/api/v1/usage", "", cookie)
+	if rrDec.Code != http.StatusOK {
+		t.Fatalf("Dec GET /api/v1/usage status = %d, body=%q", rrDec.Code, rrDec.Body.String())
+	}
+	var dec usageResp
+	if err := json.Unmarshal(rrDec.Body.Bytes(), &dec); err != nil {
+		t.Fatalf("decode Dec usage: %v", err)
+	}
+	if dec.AsOf != "2026-12-31T23:59:59Z" {
+		t.Fatalf("Dec as_of = %q, want 2026-12-31T23:59:59Z", dec.AsOf)
+	}
+	if dec.Month.Month != "2026-12" || dec.Month.Used != 8500 || dec.Month.ResetAt != "2027-01-01T00:00:00Z" || dec.Month.Status != "warning" {
+		t.Fatalf("Dec month = %+v", dec.Month)
+	}
+
+	// Exact instant of UTC month rollover: reset_at moves to Feb 1 and used counts January only.
+	f.now = time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	rrJan := doReq(f.srv, http.MethodGet, "/api/v1/usage", "", cookie)
+	if rrJan.Code != http.StatusOK {
+		t.Fatalf("Jan GET /api/v1/usage status = %d, body=%q", rrJan.Code, rrJan.Body.String())
+	}
+	var jan usageResp
+	if err := json.Unmarshal(rrJan.Body.Bytes(), &jan); err != nil {
+		t.Fatalf("decode Jan usage: %v", err)
+	}
+	if jan.AsOf != "2027-01-01T00:00:00Z" {
+		t.Fatalf("Jan as_of = %q, want 2027-01-01T00:00:00Z", jan.AsOf)
+	}
+	if jan.Month.Month != "2027-01" || jan.Month.Used != 120 || jan.Month.Remaining != 9880 || jan.Month.PercentUsed != 1.2 || jan.Month.Status != "ok" || jan.Month.ResetAt != "2027-02-01T00:00:00Z" {
+		t.Fatalf("Jan month = %+v", jan.Month)
+	}
+}
+
+func TestUsageResponseGoldenKeysBackwardsCompatible(t *testing.T) {
+	f := newTestFixture(t, true)
+	f.now = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	u, cookie := f.createSessionCookie(t, 3401, "golden-user")
+
+	ctx := context.Background()
+	srv, err := f.store.CreateServer(ctx, u.ID, &cloud.Server{Name: "alpha", URL: "https://public.example.com/a"})
+	if err != nil {
+		t.Fatalf("CreateServer: %v", err)
+	}
+	if err := f.store.RecordUsage(ctx, u.ID, srv.ID, f.now, 10, 2, 1, 250); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+
+	rr := doReq(f.srv, http.MethodGet, "/api/v1/usage?server="+srv.ID+"&days=1", "", cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/usage status = %d, body=%q", rr.Code, rr.Body.String())
+	}
+
+	var raw map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode raw usage JSON: %v", err)
+	}
+
+	assertKeys := func(label string, obj map[string]any, want []string) {
+		t.Helper()
+		if len(obj) != len(want) {
+			t.Fatalf("%s key count = %d (%v), want %d (%v)", label, len(obj), obj, len(want), want)
+		}
+		for _, k := range want {
+			if _, ok := obj[k]; !ok {
+				t.Fatalf("%s missing expected key %q", label, k)
+			}
+		}
+	}
+
+	// Pre-existing top-level keys + additive as_of.
+	assertKeys("top-level", raw, []string{
+		"server_id", "calls", "list_calls", "errors", "total_ms",
+		"today", "month", "days", "as_of",
+	})
+	// Pre-existing today keys unchanged.
+	todayObj, ok := raw["today"].(map[string]any)
+	if !ok {
+		t.Fatalf("today is not an object: %T", raw["today"])
+	}
+	assertKeys("today", todayObj, []string{
+		"day", "calls", "list_calls", "errors", "total_ms",
+	})
+	// Pre-existing month keys + additive quota-position fields.
+	monthObj, ok := raw["month"].(map[string]any)
+	if !ok {
+		t.Fatalf("month is not an object: %T", raw["month"])
+	}
+	assertKeys("month", monthObj, []string{
+		"month", "calls", "list_calls", "errors", "total_ms", "quota", "used",
+		"remaining", "percent_used", "status", "reset_at",
+	})
+	// Pre-existing days entry keys unchanged.
+	daysSlice, ok := raw["days"].([]any)
+	if !ok || len(daysSlice) != 1 {
+		t.Fatalf("days = %#v, want length 1", raw["days"])
+	}
+	dayObj, ok := daysSlice[0].(map[string]any)
+	if !ok {
+		t.Fatalf("days[0] is not an object: %T", daysSlice[0])
+	}
+	assertKeys("days[0]", dayObj, []string{
+		"day", "calls", "list_calls", "errors", "total_ms",
+	})
+
+	// Pre-existing values intact.
+	if raw["server_id"] != srv.ID || raw["calls"] != float64(10) || raw["list_calls"] != float64(2) || raw["errors"] != float64(1) || raw["total_ms"] != float64(250) {
+		t.Fatalf("pre-existing top-level values altered: %v", raw)
+	}
+	if todayObj["day"] != "2026-12-15" || todayObj["calls"] != float64(10) {
+		t.Fatalf("pre-existing today values altered: %v", todayObj)
+	}
+	if monthObj["month"] != "2026-12" || monthObj["quota"] != float64(cloud.FreeTierMonthlyQuota) || monthObj["used"] != float64(10) {
+		t.Fatalf("pre-existing month values altered: %v", monthObj)
+	}
+}
+
 func TestDemoServerRegistrationLoopbackOnlyPath(t *testing.T) {
 	f := newTestFixture(t, true)
 	u, cookie := f.createSessionCookie(t, 4001, "dave")
@@ -933,5 +1212,658 @@ func TestControlPlaneTenantIsolationAndBasicAuthRedaction(t *testing.T) {
 	}
 	if strings.Contains(f.logBuf.String(), "SUPER-SECRET-PASS") {
 		t.Fatal("basic auth password leaked into logs")
+	}
+}
+
+func TestUsageServersDeletedServerUnattributedMatchesQuota(t *testing.T) {
+	f := newTestFixture(t, true)
+	f.now = time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC)
+	u, cookie := f.createSessionCookie(t, 7001, "srv-usage-user")
+
+	ctx := context.Background()
+	srvGitHub, err := f.store.CreateServer(ctx, u.ID, &cloud.Server{Name: "github", URL: "https://public.example.com/gh"})
+	if err != nil {
+		t.Fatalf("CreateServer github: %v", err)
+	}
+	srvLegacy, err := f.store.CreateServer(ctx, u.ID, &cloud.Server{Name: "legacy", URL: "https://public.example.com/old"})
+	if err != nil {
+		t.Fatalf("CreateServer legacy: %v", err)
+	}
+	srvIdle, err := f.store.CreateServer(ctx, u.ID, &cloud.Server{Name: "idle", URL: "https://public.example.com/idle"})
+	if err != nil {
+		t.Fatalf("CreateServer idle: %v", err)
+	}
+
+	nov30 := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	dec3 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	dec15 := f.now
+
+	// Nov 30 usage (must not be counted in December, must be counted in ?month=2026-11).
+	if err := f.store.RecordUsage(ctx, u.ID, srvGitHub.ID, nov30, 50, 5, 1, 500); err != nil {
+		t.Fatalf("RecordUsage nov30: %v", err)
+	}
+	// December usage for github: 800 on Dec 3 + 12 today (Dec 15) = 812 calls (8.1% of 10,000).
+	if err := f.store.RecordUsage(ctx, u.ID, srvGitHub.ID, dec3, 800, 30, 2, 90000); err != nil {
+		t.Fatalf("RecordUsage github dec3: %v", err)
+	}
+	if err := f.store.RecordUsage(ctx, u.ID, srvGitHub.ID, dec15, 12, 10, 1, 1234); err != nil {
+		t.Fatalf("RecordUsage github dec15: %v", err)
+	}
+	// December usage for legacy before deletion.
+	if err := f.store.RecordUsage(ctx, u.ID, srvLegacy.ID, dec3, 250, 15, 4, 4200); err != nil {
+		t.Fatalf("RecordUsage legacy dec3: %v", err)
+	}
+	// Delete legacy server; usage_daily rows remain and must land in unattributed.
+	if err := f.store.DeleteServer(ctx, u.ID, srvLegacy.ID); err != nil {
+		t.Fatalf("DeleteServer legacy: %v", err)
+	}
+
+	rr := doReq(f.srv, http.MethodGet, "/api/v1/usage/servers", "", cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/usage/servers status = %d, body=%q", rr.Code, rr.Body.String())
+	}
+
+	var resp struct {
+		Month   string `json:"month"`
+		Servers []struct {
+			ServerID          string  `json:"server_id"`
+			Name              string  `json:"name"`
+			TodayCalls        int     `json:"today_calls"`
+			Calls             int     `json:"calls"`
+			ListCalls         int     `json:"list_calls"`
+			Errors            int     `json:"errors"`
+			TotalMS           int64   `json:"total_ms"`
+			QuotaSharePercent float64 `json:"quota_share_percent"`
+		} `json:"servers"`
+		Unattributed struct {
+			Calls     int   `json:"calls"`
+			ListCalls int   `json:"list_calls"`
+			Errors    int   `json:"errors"`
+			TotalMS   int64 `json:"total_ms"`
+		} `json:"unattributed"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode usage/servers: %v", err)
+	}
+
+	if resp.Month != "2026-12" {
+		t.Fatalf("month = %q, want 2026-12", resp.Month)
+	}
+	if len(resp.Servers) != 2 {
+		t.Fatalf("len(servers) = %d, want 2 (github + idle): %+v", len(resp.Servers), resp.Servers)
+	}
+
+	byID := map[string]int{}
+	var sumCalls int64
+	for i, s := range resp.Servers {
+		byID[s.ServerID] = i
+		sumCalls += int64(s.Calls)
+	}
+	ghIdx, ok := byID[srvGitHub.ID]
+	if !ok {
+		t.Fatalf("missing github server %q in response: %+v", srvGitHub.ID, resp.Servers)
+	}
+	gh := resp.Servers[ghIdx]
+	if gh.Name != "github" || gh.TodayCalls != 12 || gh.Calls != 812 || gh.ListCalls != 40 || gh.Errors != 3 || gh.TotalMS != 91234 || gh.QuotaSharePercent != 8.1 {
+		t.Fatalf("github row = %+v, want calls=812 today=12 list=40 err=3 ms=91234 share=8.1", gh)
+	}
+	idleIdx, ok := byID[srvIdle.ID]
+	if !ok {
+		t.Fatalf("missing idle server %q in response: %+v", srvIdle.ID, resp.Servers)
+	}
+	idle := resp.Servers[idleIdx]
+	if idle.Name != "idle" || idle.TodayCalls != 0 || idle.Calls != 0 || idle.QuotaSharePercent != 0 {
+		t.Fatalf("idle row = %+v, want all zeros", idle)
+	}
+	if resp.Unattributed.Calls != 250 || resp.Unattributed.ListCalls != 15 || resp.Unattributed.Errors != 4 || resp.Unattributed.TotalMS != 4200 {
+		t.Fatalf("unattributed = %+v, want (250, 15, 4, 4200)", resp.Unattributed)
+	}
+
+	// Acceptance: sum(servers[].calls) + unattributed.calls == month.used from /api/v1/usage (and QuotaForUser).
+	usageRR := doReq(f.srv, http.MethodGet, "/api/v1/usage", "", cookie)
+	if usageRR.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/usage status = %d", usageRR.Code)
+	}
+	var usageResp struct {
+		Month struct {
+			Used int64 `json:"used"`
+		} `json:"month"`
+	}
+	if err := json.Unmarshal(usageRR.Body.Bytes(), &usageResp); err != nil {
+		t.Fatalf("decode /api/v1/usage: %v", err)
+	}
+	if sumCalls+int64(resp.Unattributed.Calls) != usageResp.Month.Used {
+		t.Fatalf("sum(servers[].calls) + unattributed.calls = %d, want month.used = %d",
+			sumCalls+int64(resp.Unattributed.Calls), usageResp.Month.Used)
+	}
+
+	// Querying a past month within retention (?month=2026-11) returns Nov counts and today_calls=0.
+	novRR := doReq(f.srv, http.MethodGet, "/api/v1/usage/servers?month=2026-11", "", cookie)
+	if novRR.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/usage/servers?month=2026-11 status = %d, body=%q", novRR.Code, novRR.Body.String())
+	}
+	var novResp struct {
+		Month   string `json:"month"`
+		Servers []struct {
+			ServerID   string `json:"server_id"`
+			TodayCalls int    `json:"today_calls"`
+			Calls      int    `json:"calls"`
+		} `json:"servers"`
+	}
+	if err := json.Unmarshal(novRR.Body.Bytes(), &novResp); err != nil {
+		t.Fatalf("decode nov usage/servers: %v", err)
+	}
+	if novResp.Month != "2026-11" {
+		t.Fatalf("nov month = %q, want 2026-11", novResp.Month)
+	}
+	for _, s := range novResp.Servers {
+		if s.TodayCalls != 0 {
+			t.Fatalf("past month server %q had today_calls=%d, want 0", s.ServerID, s.TodayCalls)
+		}
+		if s.ServerID == srvGitHub.ID && s.Calls != 50 {
+			t.Fatalf("nov github calls = %d, want 50", s.Calls)
+		}
+	}
+}
+
+func TestUsageServersTenantIsolation(t *testing.T) {
+	f := newTestFixture(t, true)
+	f.now = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	uA, cookieA := f.createSessionCookie(t, 7101, "iso-user-a")
+	uB, _ := f.createSessionCookie(t, 7102, "iso-user-b")
+
+	ctx := context.Background()
+	srvA, err := f.store.CreateServer(ctx, uA.ID, &cloud.Server{Name: "github", URL: "https://public.example.com/a"})
+	if err != nil {
+		t.Fatalf("CreateServer A: %v", err)
+	}
+	srvB, err := f.store.CreateServer(ctx, uB.ID, &cloud.Server{Name: "github", URL: "https://public.example.com/b"})
+	if err != nil {
+		t.Fatalf("CreateServer B: %v", err)
+	}
+	if err := f.store.RecordUsage(ctx, uA.ID, srvA.ID, f.now, 11, 2, 0, 110); err != nil {
+		t.Fatalf("RecordUsage A: %v", err)
+	}
+	if err := f.store.RecordUsage(ctx, uB.ID, srvB.ID, f.now, 999, 88, 7, 9999); err != nil {
+		t.Fatalf("RecordUsage B: %v", err)
+	}
+
+	rr := doReq(f.srv, http.MethodGet, "/api/v1/usage/servers", "", cookieA)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/usage/servers status = %d, body=%q", rr.Code, rr.Body.String())
+	}
+	if strings.Contains(rr.Body.String(), srvB.ID) {
+		t.Fatalf("user A response leaked user B server_id %q: %s", srvB.ID, rr.Body.String())
+	}
+	var resp struct {
+		Servers []struct {
+			ServerID string `json:"server_id"`
+			Name     string `json:"name"`
+			Calls    int    `json:"calls"`
+		} `json:"servers"`
+		Unattributed struct {
+			Calls int `json:"calls"`
+		} `json:"unattributed"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Servers) != 1 || resp.Servers[0].ServerID != srvA.ID || resp.Servers[0].Calls != 11 || resp.Unattributed.Calls != 0 {
+		t.Fatalf("user A response = %+v, want only srvA (%q) with calls=11", resp, srvA.ID)
+	}
+}
+
+func TestUsageServersValidationAndAuth(t *testing.T) {
+	f := newTestFixture(t, true)
+	f.now = time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	_, cookie := f.createSessionCookie(t, 7201, "val-user")
+
+	// Unauthenticated -> 401.
+	if rr := doReq(f.srv, http.MethodGet, "/api/v1/usage/servers", ""); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", rr.Code)
+	}
+
+	// Invalid month formats -> 400.
+	for _, bad := range []string{"2026-13", "2026-00", "2026-1", "not-a-month", "2026-12-01"} {
+		rr := doReq(f.srv, http.MethodGet, "/api/v1/usage/servers?month="+bad, "", cookie)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("?month=%s status = %d, want 400 (body=%q)", bad, rr.Code, rr.Body.String())
+		}
+	}
+
+	// Month completely older than 90 days (today is 2026-12-07 -> cutoff 2026-09-08; 2026-08 ends 2026-08-31 < cutoff) -> 400.
+	if rr := doReq(f.srv, http.MethodGet, "/api/v1/usage/servers?month=2026-08", "", cookie); rr.Code != http.StatusBadRequest {
+		t.Fatalf("?month=2026-08 status = %d, want 400 (body=%q)", rr.Code, rr.Body.String())
+	}
+	// Month overlapping 90-day retention (2026-09 has days >= 2026-09-08) -> 200.
+	if rr := doReq(f.srv, http.MethodGet, "/api/v1/usage/servers?month=2026-09", "", cookie); rr.Code != http.StatusOK {
+		t.Fatalf("?month=2026-09 status = %d, want 200 (body=%q)", rr.Code, rr.Body.String())
+	}
+}
+
+type countingUsageStore struct {
+	cloud.Store
+
+	serversForUser atomic.Int32
+	usageDay       atomic.Int32
+	usageRange     atomic.Int32
+	usageByServer  atomic.Int32
+	quotaForUser   atomic.Int32
+	sessionByID    atomic.Int32
+	userByID       atomic.Int32
+}
+
+func (c *countingUsageStore) ServersForUser(ctx context.Context, userID string) ([]*cloud.Server, error) {
+	c.serversForUser.Add(1)
+	return c.Store.ServersForUser(ctx, userID)
+}
+
+func (c *countingUsageStore) UsageDay(ctx context.Context, userID, serverID string, day time.Time) (int, int, int, int64, error) {
+	c.usageDay.Add(1)
+	return c.Store.UsageDay(ctx, userID, serverID, day)
+}
+
+func (c *countingUsageStore) UsageRange(ctx context.Context, userID, serverID string, from, to time.Time) ([]cloud.UsageRow, error) {
+	c.usageRange.Add(1)
+	return c.Store.UsageRange(ctx, userID, serverID, from, to)
+}
+
+func (c *countingUsageStore) UsageByServer(ctx context.Context, userID string, from, to time.Time) ([]cloud.UsageRow, error) {
+	c.usageByServer.Add(1)
+	return c.Store.UsageByServer(ctx, userID, from, to)
+}
+
+func (c *countingUsageStore) QuotaForUser(ctx context.Context, userID string, month time.Time) (int64, error) {
+	c.quotaForUser.Add(1)
+	return c.Store.QuotaForUser(ctx, userID, month)
+}
+
+func (c *countingUsageStore) SessionByID(ctx context.Context, id string) (*cloud.Session, error) {
+	c.sessionByID.Add(1)
+	return c.Store.SessionByID(ctx, id)
+}
+
+func (c *countingUsageStore) UserByID(ctx context.Context, id string) (*cloud.User, error) {
+	c.userByID.Add(1)
+	return c.Store.UserByID(ctx, id)
+}
+
+func (c *countingUsageStore) reset() {
+	c.serversForUser.Store(0)
+	c.usageDay.Store(0)
+	c.usageRange.Store(0)
+	c.usageByServer.Store(0)
+	c.quotaForUser.Store(0)
+	c.sessionByID.Store(0)
+	c.userByID.Store(0)
+}
+
+func (c *countingUsageStore) usageQueryCalls() int32 {
+	return c.serversForUser.Load() + c.usageDay.Load() + c.usageRange.Load() + c.usageByServer.Load() + c.quotaForUser.Load()
+}
+
+func (c *countingUsageStore) allCalls() int32 {
+	return c.usageQueryCalls() + c.sessionByID.Load() + c.userByID.Load()
+}
+
+func TestUsageRangeEliminatesNPlusOneStoreCalls(t *testing.T) {
+	ctx := context.Background()
+	mem := cloud.NewMemStore(testEncKey)
+	wrapped := &countingUsageStore{Store: mem}
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	srv := NewServer(wrapped, Options{
+		Now:        func() time.Time { return now },
+		SSRFLookup: fakeLookup,
+	})
+
+	u, err := mem.UpsertUser(ctx, 7301, "batch-user", "")
+	if err != nil {
+		t.Fatalf("UpsertUser: %v", err)
+	}
+	sess, err := mem.CreateSession(ctx, u.ID, now.Add(24*time.Hour))
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	cookie := &http.Cookie{Name: sessionCookieName, Value: sess.ID}
+
+	// Register 5 servers and seed usage across 30 days (the old ~300-query scenario).
+	var servers []*cloud.Server
+	for i := 0; i < cloud.MaxServersPerUser; i++ {
+		s, err := mem.CreateServer(ctx, u.ID, &cloud.Server{
+			Name: "srv-" + string(rune('a'+i)),
+			URL:  "https://public.example.com/" + string(rune('a'+i)),
+		})
+		if err != nil {
+			t.Fatalf("CreateServer %d: %v", i, err)
+		}
+		servers = append(servers, s)
+		for d := 0; d < 30; d++ {
+			day := now.AddDate(0, 0, -d)
+			if err := mem.RecordUsage(ctx, u.ID, s.ID, day, 2, 1, 0, 10); err != nil {
+				t.Fatalf("RecordUsage: %v", err)
+			}
+		}
+	}
+
+	// 1. Direct computeUsage call: total store calls <= 3, zero UsageDay calls.
+	wrapped.reset()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/usage?days=30", nil)
+	resp, status, errMsg := srv.computeUsage(req, u.ID, "", 30)
+	if status != http.StatusOK || errMsg != "" {
+		t.Fatalf("computeUsage status=%d err=%q", status, errMsg)
+	}
+	if resp.Calls != 5*30*2 || resp.Month.Used != 5*20*2 {
+		t.Fatalf("computeUsage totals = (calls=%d, month.used=%d), want (300, 200)", resp.Calls, resp.Month.Used)
+	}
+	if wrapped.usageDay.Load() != 0 {
+		t.Fatalf("computeUsage called UsageDay %d times, want 0", wrapped.usageDay.Load())
+	}
+	if got := wrapped.allCalls(); got > 3 {
+		t.Fatalf("computeUsage store calls = %d, want <= 3", got)
+	}
+
+	// 2. Full HTTP request GET /api/v1/usage?days=30: <= 3 usage store calls, zero UsageDay calls.
+	wrapped.reset()
+	rr := doReq(srv, http.MethodGet, "/api/v1/usage?days=30", "", cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/usage status = %d, body=%q", rr.Code, rr.Body.String())
+	}
+	if wrapped.usageDay.Load() != 0 {
+		t.Fatalf("GET /api/v1/usage called UsageDay %d times, want 0", wrapped.usageDay.Load())
+	}
+	if got := wrapped.usageQueryCalls(); got > 3 {
+		t.Fatalf("GET /api/v1/usage usage store calls = %d, want <= 3", got)
+	}
+
+	// 3. Single-server query GET /api/v1/usage?server=<id>&days=30: <= 3 usage store calls.
+	wrapped.reset()
+	rrOne := doReq(srv, http.MethodGet, "/api/v1/usage?server="+servers[0].ID+"&days=30", "", cookie)
+	if rrOne.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/usage?server=... status = %d, body=%q", rrOne.Code, rrOne.Body.String())
+	}
+	if wrapped.usageDay.Load() != 0 {
+		t.Fatalf("single-server usage called UsageDay %d times, want 0", wrapped.usageDay.Load())
+	}
+	if got := wrapped.usageQueryCalls(); got > 3 {
+		t.Fatalf("single-server usage store calls = %d, want <= 3", got)
+	}
+}
+
+func TestUsageKeysRevokedHistoryAndNoSecretsOrWrongTenant(t *testing.T) {
+	f := newTestFixture(t, true)
+	f.now = time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC)
+	u, cookie := f.createSessionCookie(t, 7401, "keys-usage-user")
+
+	ctx := context.Background()
+	activePlain, activeKey, err := f.store.CreateAPIKey(ctx, u.ID, "claude-desktop")
+	if err != nil {
+		t.Fatalf("CreateAPIKey active: %v", err)
+	}
+	revokedPlain, revokedKey, err := f.store.CreateAPIKey(ctx, u.ID, "old-laptop")
+	if err != nil {
+		t.Fatalf("CreateAPIKey revoked: %v", err)
+	}
+
+	nov30 := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	dec3 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	dec15 := f.now
+	lastUsedActive := time.Date(2026, 12, 15, 13, 30, 0, 0, time.UTC)
+	lastUsedRevoked := time.Date(2026, 12, 4, 9, 15, 0, 0, time.UTC)
+
+	if err := f.store.TouchKey(ctx, activeKey.ID, lastUsedActive); err != nil {
+		t.Fatalf("TouchKey active: %v", err)
+	}
+	if err := f.store.TouchKey(ctx, revokedKey.ID, lastUsedRevoked); err != nil {
+		t.Fatalf("TouchKey revoked: %v", err)
+	}
+
+	// Nov 30 row (must be excluded from Dec, included in ?month=2026-11).
+	if err := f.store.RecordKeyUsage(ctx, activeKey.ID, u.ID, nov30, cloud.KeyUsageDelta{
+		Calls: 99, ListCalls: 11, Errors: 2, RateLimited: 3, WrongTenant: 5,
+	}); err != nil {
+		t.Fatalf("RecordKeyUsage nov30: %v", err)
+	}
+	// Active key Dec usage: Dec 3 (405 calls, 20 list, 1 err, 2 rl, 7 wt) + Dec 15 today (5 calls, 2 list, 0 err, 1 rl, 3 wt).
+	if err := f.store.RecordKeyUsage(ctx, activeKey.ID, u.ID, dec3, cloud.KeyUsageDelta{
+		Calls: 405, ListCalls: 20, Errors: 1, RateLimited: 2, WrongTenant: 7,
+	}); err != nil {
+		t.Fatalf("RecordKeyUsage active dec3: %v", err)
+	}
+	if err := f.store.RecordKeyUsage(ctx, activeKey.ID, u.ID, dec15, cloud.KeyUsageDelta{
+		Calls: 5, ListCalls: 2, Errors: 0, RateLimited: 1, WrongTenant: 3,
+	}); err != nil {
+		t.Fatalf("RecordKeyUsage active dec15: %v", err)
+	}
+	// Revoked key Dec usage before revocation (including non-zero WrongTenant that must never leak).
+	if err := f.store.RecordKeyUsage(ctx, revokedKey.ID, u.ID, dec3, cloud.KeyUsageDelta{
+		Calls: 120, ListCalls: 8, Errors: 4, RateLimited: 15, WrongTenant: 19,
+	}); err != nil {
+		t.Fatalf("RecordKeyUsage revoked dec3: %v", err)
+	}
+	if err := f.store.RevokeAPIKey(ctx, u.ID, revokedKey.ID); err != nil {
+		t.Fatalf("RevokeAPIKey: %v", err)
+	}
+
+	rr := doReq(f.srv, http.MethodGet, "/api/v1/usage/keys", "", cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/usage/keys status = %d, body=%q", rr.Code, rr.Body.String())
+	}
+	body := rr.Body.String()
+
+	// Acceptance 2: never contains key_hash or any mgk_ string longer than 8-char prefix.
+	longMgkRe := regexp.MustCompile(`mgk_[A-Za-z0-9]{5,}`)
+	if match := longMgkRe.FindString(body); match != "" {
+		t.Fatalf("GET /api/v1/usage/keys leaked mgk_ token longer than 8 chars: %q", match)
+	}
+	for _, forbidden := range []string{
+		"key_hash",
+		activeKey.KeyHash,
+		revokedKey.KeyHash,
+		activePlain,
+		revokedPlain,
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("GET /api/v1/usage/keys body leaked forbidden string %q", forbidden)
+		}
+	}
+
+	// Acceptance 5: wrong_tenant appears nowhere in the tenant endpoint response.
+	if strings.Contains(strings.ToLower(body), "wrong_tenant") {
+		t.Fatalf("GET /api/v1/usage/keys body must never contain wrong_tenant: %s", body)
+	}
+
+	var resp struct {
+		Month string `json:"month"`
+		Keys  []struct {
+			KeyID       string     `json:"key_id"`
+			Name        string     `json:"name"`
+			KeyPrefix   string     `json:"key_prefix"`
+			Revoked     bool       `json:"revoked"`
+			TodayCalls  int        `json:"today_calls"`
+			Calls       int        `json:"calls"`
+			ListCalls   int        `json:"list_calls"`
+			Errors      int        `json:"errors"`
+			RateLimited int        `json:"rate_limited"`
+			LastUsedAt  *time.Time `json:"last_used_at"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode usage/keys: %v", err)
+	}
+	if resp.Month != "2026-12" {
+		t.Fatalf("month = %q, want 2026-12", resp.Month)
+	}
+	if len(resp.Keys) != 2 {
+		t.Fatalf("len(keys) = %d, want 2: %+v", len(resp.Keys), resp.Keys)
+	}
+
+	byID := map[string]int{}
+	for i, k := range resp.Keys {
+		byID[k.KeyID] = i
+	}
+
+	actIdx, ok := byID[activeKey.ID]
+	if !ok {
+		t.Fatalf("missing active key %q: %+v", activeKey.ID, resp.Keys)
+	}
+	act := resp.Keys[actIdx]
+	if act.Name != "claude-desktop" || act.KeyPrefix != activeKey.KeyPrefix || act.Revoked ||
+		act.TodayCalls != 5 || act.Calls != 410 || act.ListCalls != 22 || act.Errors != 1 || act.RateLimited != 3 {
+		t.Fatalf("active key row = %+v", act)
+	}
+	if act.LastUsedAt == nil || !act.LastUsedAt.Equal(lastUsedActive) {
+		t.Fatalf("active key last_used_at = %v, want %v", act.LastUsedAt, lastUsedActive)
+	}
+
+	// Acceptance 1: revoked key with history appears with revoked=true and its counts.
+	revIdx, ok := byID[revokedKey.ID]
+	if !ok {
+		t.Fatalf("missing revoked key %q: %+v", revokedKey.ID, resp.Keys)
+	}
+	rev := resp.Keys[revIdx]
+	if rev.Name != "old-laptop" || rev.KeyPrefix != revokedKey.KeyPrefix || !rev.Revoked ||
+		rev.TodayCalls != 0 || rev.Calls != 120 || rev.ListCalls != 8 || rev.Errors != 4 || rev.RateLimited != 15 {
+		t.Fatalf("revoked key row = %+v", rev)
+	}
+	if rev.LastUsedAt == nil || !rev.LastUsedAt.Equal(lastUsedRevoked) {
+		t.Fatalf("revoked key last_used_at = %v, want %v", rev.LastUsedAt, lastUsedRevoked)
+	}
+
+	// Verify exact JSON field set per key (no extra secret or wrong_tenant fields).
+	var raw struct {
+		Keys []map[string]any `json:"keys"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode raw usage/keys: %v", err)
+	}
+	allowedFields := map[string]bool{
+		"key_id": true, "name": true, "key_prefix": true, "revoked": true,
+		"today_calls": true, "calls": true, "list_calls": true, "errors": true,
+		"rate_limited": true, "last_used_at": true,
+	}
+	for i, obj := range raw.Keys {
+		for k := range obj {
+			if !allowedFields[k] {
+				t.Fatalf("keys[%d] has unexpected field %q (full object: %v)", i, k, obj)
+			}
+		}
+	}
+
+	// Past month within retention (?month=2026-11) returns Nov counts and today_calls=0.
+	novRR := doReq(f.srv, http.MethodGet, "/api/v1/usage/keys?month=2026-11", "", cookie)
+	if novRR.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/usage/keys?month=2026-11 status = %d, body=%q", novRR.Code, novRR.Body.String())
+	}
+	var novResp struct {
+		Month string `json:"month"`
+		Keys  []struct {
+			KeyID       string `json:"key_id"`
+			TodayCalls  int    `json:"today_calls"`
+			Calls       int    `json:"calls"`
+			RateLimited int    `json:"rate_limited"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(novRR.Body.Bytes(), &novResp); err != nil {
+		t.Fatalf("decode nov usage/keys: %v", err)
+	}
+	if novResp.Month != "2026-11" {
+		t.Fatalf("nov month = %q, want 2026-11", novResp.Month)
+	}
+	for _, k := range novResp.Keys {
+		if k.TodayCalls != 0 {
+			t.Fatalf("past month key %q had today_calls=%d, want 0", k.KeyID, k.TodayCalls)
+		}
+		if k.KeyID == activeKey.ID && (k.Calls != 99 || k.RateLimited != 3) {
+			t.Fatalf("nov active key = %+v, want calls=99 rate_limited=3", k)
+		}
+	}
+}
+
+func TestUsageKeysTenantIsolationIdenticalKeyNames(t *testing.T) {
+	f := newTestFixture(t, true)
+	f.now = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	uA, cookieA := f.createSessionCookie(t, 7501, "keys-iso-a")
+	uB, _ := f.createSessionCookie(t, 7502, "keys-iso-b")
+
+	ctx := context.Background()
+	_, keyA, err := f.store.CreateAPIKey(ctx, uA.ID, "claude-desktop")
+	if err != nil {
+		t.Fatalf("CreateAPIKey A: %v", err)
+	}
+	_, keyB, err := f.store.CreateAPIKey(ctx, uB.ID, "claude-desktop")
+	if err != nil {
+		t.Fatalf("CreateAPIKey B: %v", err)
+	}
+	if err := f.store.RecordKeyUsage(ctx, keyA.ID, uA.ID, f.now, cloud.KeyUsageDelta{
+		Calls: 14, ListCalls: 3, Errors: 1, RateLimited: 2,
+	}); err != nil {
+		t.Fatalf("RecordKeyUsage A: %v", err)
+	}
+	if err := f.store.RecordKeyUsage(ctx, keyB.ID, uB.ID, f.now, cloud.KeyUsageDelta{
+		Calls: 888, ListCalls: 77, Errors: 66, RateLimited: 55, WrongTenant: 44,
+	}); err != nil {
+		t.Fatalf("RecordKeyUsage B: %v", err)
+	}
+
+	rr := doReq(f.srv, http.MethodGet, "/api/v1/usage/keys", "", cookieA)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/usage/keys status = %d, body=%q", rr.Code, rr.Body.String())
+	}
+	body := rr.Body.String()
+	if strings.Contains(body, keyB.ID) || strings.Contains(body, keyB.KeyPrefix) {
+		t.Fatalf("user A usage/keys leaked user B key: %s", body)
+	}
+
+	var resp struct {
+		Keys []struct {
+			KeyID       string `json:"key_id"`
+			Name        string `json:"name"`
+			Calls       int    `json:"calls"`
+			RateLimited int    `json:"rate_limited"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Keys) != 1 || resp.Keys[0].KeyID != keyA.ID || resp.Keys[0].Name != "claude-desktop" ||
+		resp.Keys[0].Calls != 14 || resp.Keys[0].RateLimited != 2 {
+		t.Fatalf("user A keys = %+v, want only keyA (%q) with calls=14 rate_limited=2", resp.Keys, keyA.ID)
+	}
+}
+
+func TestUsageKeysValidationAndEmpty(t *testing.T) {
+	f := newTestFixture(t, true)
+	f.now = time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	_, cookie := f.createSessionCookie(t, 7601, "keys-val-user")
+
+	// Unauthenticated -> 401.
+	if rr := doReq(f.srv, http.MethodGet, "/api/v1/usage/keys", ""); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", rr.Code)
+	}
+
+	// Zero keys returns empty JSON array [].
+	emptyRR := doReq(f.srv, http.MethodGet, "/api/v1/usage/keys", "", cookie)
+	if emptyRR.Code != http.StatusOK {
+		t.Fatalf("empty keys status = %d, body=%q", emptyRR.Code, emptyRR.Body.String())
+	}
+	if !strings.Contains(emptyRR.Body.String(), `"keys":[]`) {
+		t.Fatalf("expected empty JSON array for keys, got %s", emptyRR.Body.String())
+	}
+
+	// Invalid month formats -> 400.
+	for _, bad := range []string{"2026-13", "2026-00", "2026-1", "not-a-month", "2026-12-01"} {
+		rr := doReq(f.srv, http.MethodGet, "/api/v1/usage/keys?month="+bad, "", cookie)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("?month=%s status = %d, want 400 (body=%q)", bad, rr.Code, rr.Body.String())
+		}
+	}
+
+	// Outside 90-day retention -> 400; overlapping 90-day retention -> 200.
+	if rr := doReq(f.srv, http.MethodGet, "/api/v1/usage/keys?month=2026-08", "", cookie); rr.Code != http.StatusBadRequest {
+		t.Fatalf("?month=2026-08 status = %d, want 400 (body=%q)", rr.Code, rr.Body.String())
+	}
+	if rr := doReq(f.srv, http.MethodGet, "/api/v1/usage/keys?month=2026-09", "", cookie); rr.Code != http.StatusOK {
+		t.Fatalf("?month=2026-09 status = %d, want 200 (body=%q)", rr.Code, rr.Body.String())
 	}
 }

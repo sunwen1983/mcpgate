@@ -101,6 +101,9 @@ type backendState struct {
 	// serverID is the Slice 1 store id of a tenant server. Empty for
 	// OSS backends; the usage recorder keys its rows by it.
 	serverID string
+	// tracker holds in-memory 5-minute health counters for a tenant
+	// backend (spec DA-2). Nil for OSS backends.
+	tracker *tenantHealthTracker
 }
 
 // rateLimiter is the Allow contract shared by the in-process limiter
@@ -169,6 +172,7 @@ type Gateway struct {
 	backends    map[string]*backendState
 	handler     http.Handler
 	logger      *slog.Logger
+	now         func() time.Time
 	newBackend  func(config.Backend) (backend.Backend, error) // injectable for tests
 }
 
@@ -186,15 +190,20 @@ func newWithBackendFactory(cfg *config.Config, logger *slog.Logger, configPath s
 // newGateway is the shared constructor. cloud is nil for the OSS
 // binary; NewCloud passes the store and options for tenant mode.
 func newGateway(cfg *config.Config, logger *slog.Logger, configPath string, factory func(config.Backend) (backend.Backend, error), cs *cloudSetup) (*Gateway, error) {
+	nowFn := time.Now
+	if cs != nil && cs.opts.Now != nil {
+		nowFn = cs.opts.Now
+	}
 	g := &Gateway{
 		cfg:        cfg,
 		configPath: configPath,
-		startedAt:  time.Now(),
-		loadedAt:   time.Now(),
+		startedAt:  nowFn(),
+		loadedAt:   nowFn(),
 		auth:       auth.New(cfg.APIKeys, nil, nil),
 		limiters:   map[string]rateLimiter{},
 		backends:   map[string]*backendState{},
 		logger:     logger,
+		now:        nowFn,
 		newBackend: factory,
 	}
 	if cs != nil {
@@ -282,7 +291,12 @@ func newGateway(cfg *config.Config, logger *slog.Logger, configPath string, fact
 		// operator key; tenant keys get 401. /healthz and /readyz
 		// stay public.
 		mux.HandleFunc("/admin/tenants/reload", g.handleTenantReload)
-		mux.Handle("/metrics", g.operatorOnly(promhttp.Handler()))
+		mux.HandleFunc("/admin/tenants/health", g.handleTenantHealth)
+		promHandler := promhttp.Handler()
+		mux.Handle("/metrics", g.operatorOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			g.syncTenantBreakerMetrics()
+			promHandler.ServeHTTP(w, r)
+		})))
 	} else {
 		mux.Handle("/metrics", promhttp.Handler())
 	}
@@ -293,7 +307,7 @@ func newGateway(cfg *config.Config, logger *slog.Logger, configPath string, fact
 		// Load the tenant registry at startup so a restart serves
 		// existing tenants without a poke. A load failure is
 		// logged, not fatal: the poll backstop retries.
-		if n, err := g.refreshTenants(context.Background()); err != nil {
+		if n, err := g.refreshTenants(context.Background(), "startup"); err != nil {
 			logger.Warn("initial tenant load failed", "error", err)
 		} else {
 			logger.Info("tenants loaded", "tenant_backends", n)
@@ -347,6 +361,7 @@ type backendSnapshot struct {
 	cache    cache.Store
 	health   *health.Checker
 	serverID string
+	tracker  *tenantHealthTracker
 }
 
 // snapshotBackend returns one backend's per-request snapshot, or
@@ -1035,9 +1050,9 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 	var snap backendSnapshot
 	var backendOK bool
 	var apiKey config.APIKey
-	// usageUserID/usageServerID identify the usage row in cloud
-	// mode; empty in OSS mode, where nothing is recorded.
-	var usageUserID, usageServerID string
+	// usageUserID/usageServerID/usageKeyID identify the usage rows in
+	// cloud mode; empty in OSS mode, where nothing is recorded.
+	var usageUserID, usageServerID, usageKeyID string
 	if g.cloudMode {
 		userID, serverName, ok := parseTenantPath(backendName)
 		if !ok {
@@ -1046,24 +1061,28 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		ckey, ok := g.authenticateCloudKey(r)
 		if !ok {
+			metrics.CloudRequestsRejected.WithLabelValues("unauthorized").Inc()
 			log.Info("request rejected", "reason", "unauthorized", "backend", serverName, "tenant", userID)
 			writeRPCError(w, http.StatusUnauthorized, nil, -32001, "missing or invalid API key")
 			return
 		}
 		snap, backendOK = g.snapshotTenant(userID, serverName)
 		if !backendOK {
+			metrics.CloudRequestsRejected.WithLabelValues("unknown_backend").Inc()
 			log.Info("request rejected", "reason", "unknown_backend", "backend", serverName, "tenant", userID)
 			writeRPCError(w, http.StatusNotFound, nil, -32601, "unknown backend: "+serverName)
 			return
 		}
 		if ckey.UserID != userID {
+			metrics.CloudRequestsRejected.WithLabelValues("wrong_tenant").Inc()
+			g.recordKeyRejection(ckey.ID, ckey.UserID, keyRejectionWrongTenant)
 			log.Info("request rejected", "reason", "wrong_tenant", "backend", serverName, "tenant", userID)
 			writeRPCError(w, http.StatusForbidden, nil, -32001, "API key does not belong to this user")
 			return
 		}
 		// TouchKey after auth + owner check; a failure is logged,
 		// not fatal — the request proceeds on its resolved key.
-		if err := g.cloudStore.TouchKey(r.Context(), ckey.ID, time.Now()); err != nil {
+		if err := g.cloudStore.TouchKey(r.Context(), ckey.ID, g.now()); err != nil {
 			log.Warn("touch key failed", "error", err)
 		}
 		// Quota check (Slice 3): after auth + owner, before the
@@ -1071,12 +1090,13 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 		// so the method is unknown and every request is gated while
 		// the user is over quota — tools/list included, though
 		// tools/list itself never consumes quota.
-		if g.usageRecorder.checkQuota(r.Context(), userID, time.Now()) {
+		if g.usageRecorder.checkQuota(r.Context(), userID, g.now()) {
+			metrics.CloudRequestsRejected.WithLabelValues("quota_exceeded").Inc()
 			log.Info("request rejected", "reason", "quota_exceeded", "backend", serverName, "tenant", userID)
 			writeRPCError(w, http.StatusTooManyRequests, nil, -32002, "quota exceeded")
 			return
 		}
-		usageUserID, usageServerID = userID, snap.serverID
+		usageUserID, usageServerID, usageKeyID = userID, snap.serverID, ckey.ID
 		apiKey = cloudAPIKeyToConfig(ckey)
 		g.mu.RLock()
 		cfg = g.cfg
@@ -1111,6 +1131,7 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 	// 2. Rate limit.
 	if !g.limiterFor(cfg, apiKey).Allow(apiKey.Name) {
 		metrics.RateLimitRejections.WithLabelValues(apiKey.Name).Inc()
+		g.recordKeyRejection(usageKeyID, usageUserID, keyRejectionRateLimited)
 		log.Info("request rejected", "reason", "rate_limited")
 		writeRPCError(w, http.StatusTooManyRequests, nil, -32002, "rate limit exceeded")
 		return
@@ -1205,10 +1226,20 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, breaker.ErrOpen) {
 			metrics.RequestsTotal.WithLabelValues(backendName, req.Method, "rejected").Inc()
 			log.Info("request rejected", "reason", "circuit_open")
+			// Caveat: the D10 rule engine's 5-minute server_5xx_rate uses the
+			// D7 in-memory ring (requests_5m/errors_5xx_5m), not this persisted
+			// column; the persisted http_5xx serves month aggregates. A 503
+			// increments http_5xx without incrementing calls, so http_5xx can
+			// exceed calls by the number of unserved 503s — rates computed from
+			// it must account for that.
+			g.recordOutcome(snap.tracker, usageUserID, usageServerID, usageKeyID, req.Method, false, http.StatusServiceUnavailable, 0)
 			writeRPCError(w, http.StatusServiceUnavailable, id, jsonRPCErrorCodeBackendFailure,
 				"backend unavailable: circuit breaker open")
 			return
 		}
+	}
+	if g.cloudMode && snap.breaker.State() == breaker.HalfOpen {
+		g.syncTenantBreakerMetrics()
 	}
 
 	// 5b. Health check. A backend the prober marked unhealthy fails fast
@@ -1218,6 +1249,7 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 	if snap.health != nil && !snap.health.Healthy() {
 		metrics.RequestsTotal.WithLabelValues(backendName, req.Method, "rejected").Inc()
 		log.Info("request rejected", "reason", "backend_unhealthy")
+		g.recordOutcome(snap.tracker, usageUserID, usageServerID, usageKeyID, req.Method, false, http.StatusServiceUnavailable, 0)
 		writeRPCError(w, http.StatusServiceUnavailable, id, jsonRPCErrorCodeBackendFailure,
 			"backend unavailable: health check failing")
 		return
@@ -1234,7 +1266,7 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 		if streamer, ok := snap.backend.(backend.Streamer); ok {
 			outcome := g.serveStream(w, r, log, snap, backendName, req, id, streamer, apiKey.Scopes, cfg.ToolScopes)
 			if outcome.counted {
-				g.recordUsage(usageUserID, usageServerID, req.Method, outcome.isError, outcome.elapsed)
+				g.recordOutcome(snap.tracker, usageUserID, usageServerID, usageKeyID, req.Method, outcome.isError, outcome.httpStatus, outcome.elapsed)
 			}
 			return
 		}
@@ -1276,7 +1308,7 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 				// Only the request's session is known on a hit: the
 				// cache stores the payload, never a session ID.
 				relaySessionID(w, sticky, "", sessionID)
-				g.recordUsage(usageUserID, usageServerID, req.Method, payload.Error != nil, time.Since(reqStart))
+				g.recordOutcome(snap.tracker, usageUserID, usageServerID, usageKeyID, req.Method, payload.Error != nil, http.StatusOK, time.Since(reqStart))
 				writeResponse(w, encoded, sse, "HIT")
 				return
 			}
@@ -1296,14 +1328,16 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 		metrics.RequestsTotal.WithLabelValues(backendName, req.Method, "backend_error").Inc()
 		snap.breaker.RecordFailure()
 		metrics.BreakerState.WithLabelValues(backendName).Set(float64(breakerStateValue(snap.breaker.State())))
+		g.syncTenantBreakerMetrics()
 		log.Error("backend call failed", "error", err, "latency_ms", elapsed.Milliseconds())
-		g.recordUsage(usageUserID, usageServerID, req.Method, true, elapsed)
+		g.recordOutcome(snap.tracker, usageUserID, usageServerID, usageKeyID, req.Method, true, http.StatusBadGateway, elapsed)
 		writeRPCError(w, http.StatusBadGateway, id, jsonRPCErrorCodeBackendFailure,
 			"backend error: "+err.Error())
 		return
 	}
 	snap.breaker.RecordSuccess()
 	metrics.BreakerState.WithLabelValues(backendName).Set(float64(breakerStateValue(snap.breaker.State())))
+	g.syncTenantBreakerMetrics()
 
 	status := "ok"
 	if resp.Error != nil {
@@ -1314,7 +1348,7 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 		ttl = 0
 	}
 	metrics.RequestsTotal.WithLabelValues(backendName, req.Method, status).Inc()
-	g.recordUsage(usageUserID, usageServerID, req.Method, resp.Error != nil, elapsed)
+	g.recordOutcome(snap.tracker, usageUserID, usageServerID, usageKeyID, req.Method, resp.Error != nil, http.StatusOK, elapsed)
 
 	resp.JSONRPC = "2.0"
 	resp.ID = id // echo the client's id, not the backend's
@@ -1363,12 +1397,34 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 	writeResponse(w, encoded, sse, cacheStatus)
 }
 
-// recordUsage counts one served MCP request in cloud mode. In OSS
-// mode usageUserID is empty and this is a no-op. elapsed is the
-// backend latency; for a cache hit it is the request latency so far.
-func (g *Gateway) recordUsage(userID, serverID, method string, isError bool, elapsed time.Duration) {
-	if g.cloudMode && userID != "" {
-		g.usageRecorder.record(userID, serverID, method, isError, elapsed, time.Now())
+// recordOutcome counts one MCP request in cloud mode (both the persisted
+// usage recorder and the in-memory per-tenant health ring). In OSS mode
+// usageUserID is empty and this is a no-op. httpStatus is the HTTP
+// status actually sent to the client (200, 502, 503, ...). elapsed is
+// the backend latency; for a cache hit it is the request latency so
+// far, and 0 for a 503 fast-fail.
+func (g *Gateway) recordOutcome(tracker *tenantHealthTracker, userID, serverID, keyID, method string, isError bool, httpStatus int, elapsed time.Duration) {
+	if !g.cloudMode || userID == "" {
+		return
+	}
+	now := g.now()
+	if tracker != nil {
+		tracker.record(httpStatus, now)
+	}
+	g.usageRecorder.record(userID, serverID, keyID, method, isError, httpStatus, elapsed, now)
+}
+
+// recordUsage counts one MCP request in cloud mode without a health tracker.
+// In OSS mode it is a no-op.
+func (g *Gateway) recordUsage(userID, serverID, keyID, method string, isError bool, httpStatus int, elapsed time.Duration) {
+	g.recordOutcome(nil, userID, serverID, keyID, method, isError, httpStatus, elapsed)
+}
+
+// recordKeyRejection counts one per-key rejection (rate_limited or
+// wrong_tenant) in cloud mode. In OSS mode it is a no-op.
+func (g *Gateway) recordKeyRejection(keyID, userID, kind string) {
+	if g.cloudMode && keyID != "" && userID != "" {
+		g.usageRecorder.recordKeyRejection(keyID, userID, kind, g.now())
 	}
 }
 
@@ -1378,9 +1434,10 @@ func (g *Gateway) recordUsage(userID, serverID, method string, isError bool, ela
 // (nothing was served), and true once a response was relayed or the
 // stream failed after starting.
 type streamOutcome struct {
-	counted bool
-	isError bool
-	elapsed time.Duration
+	counted    bool
+	isError    bool
+	httpStatus int
+	elapsed    time.Duration
 }
 
 // serveStream relays a backend's live event stream to a client that
@@ -1420,9 +1477,10 @@ func (g *Gateway) serveStream(w http.ResponseWriter, r *http.Request, log *slog.
 		metrics.RequestsTotal.WithLabelValues(backendName, req.Method, "backend_error").Inc()
 		snap.breaker.RecordFailure()
 		metrics.BreakerState.WithLabelValues(backendName).Set(float64(breakerStateValue(snap.breaker.State())))
+		g.syncTenantBreakerMetrics()
 		log.Error("backend stream failed", "error", err, "latency_ms", time.Since(start).Milliseconds())
 		writeRPCError(w, http.StatusBadGateway, id, jsonRPCErrorCodeBackendFailure, "backend error: "+err.Error())
-		outcome = streamOutcome{counted: true, isError: true, elapsed: time.Since(start)}
+		outcome = streamOutcome{counted: true, isError: true, httpStatus: http.StatusBadGateway, elapsed: time.Since(start)}
 		return outcome
 	}
 	defer stream.Close()
@@ -1434,7 +1492,7 @@ func (g *Gateway) serveStream(w http.ResponseWriter, r *http.Request, log *slog.
 		// live, so fail plainly instead of buffering a stream.
 		_ = stream.Close()
 		writeRPCError(w, http.StatusInternalServerError, id, -32603, "streaming not supported by this server")
-		outcome = streamOutcome{counted: true, isError: true, elapsed: time.Since(start)}
+		outcome = streamOutcome{counted: true, isError: true, httpStatus: http.StatusInternalServerError, elapsed: time.Since(start)}
 		return outcome
 	}
 	var backendSessionID string
@@ -1476,11 +1534,12 @@ func (g *Gateway) serveStream(w http.ResponseWriter, r *http.Request, log *slog.
 			log.Info("stream ended", "reason", "client_disconnected")
 			return
 		}
-		outcome = streamOutcome{counted: true, isError: true, elapsed: time.Since(start)}
+		outcome = streamOutcome{counted: true, isError: true, httpStatus: http.StatusOK, elapsed: time.Since(start)}
 		metrics.BackendErrors.WithLabelValues(backendName).Inc()
 		metrics.RequestsTotal.WithLabelValues(backendName, req.Method, "backend_error").Inc()
 		snap.breaker.RecordFailure()
 		metrics.BreakerState.WithLabelValues(backendName).Set(float64(breakerStateValue(snap.breaker.State())))
+		g.syncTenantBreakerMetrics()
 		log.Error("backend stream failed", "error", err, "latency_ms", time.Since(start).Milliseconds())
 		errResp := backend.Response{JSONRPC: "2.0", ID: id, Error: &backend.Error{
 			Code: jsonRPCErrorCodeBackendFailure, Message: "backend error: " + err.Error(),
@@ -1584,13 +1643,14 @@ func (g *Gateway) serveStream(w http.ResponseWriter, r *http.Request, log *slog.
 		metrics.RequestDuration.WithLabelValues(backendName).Observe(elapsed.Seconds())
 		snap.breaker.RecordSuccess()
 		metrics.BreakerState.WithLabelValues(backendName).Set(float64(breakerStateValue(snap.breaker.State())))
+		g.syncTenantBreakerMetrics()
 		status := "ok"
 		if resp.Error != nil {
 			status = "rpc_error"
 		}
 		metrics.RequestsTotal.WithLabelValues(backendName, req.Method, status).Inc()
 		log.Info("request served", "cache", "stream", "latency_ms", elapsed.Milliseconds(), "status", status)
-		outcome = streamOutcome{counted: true, isError: resp.Error != nil, elapsed: elapsed}
+		outcome = streamOutcome{counted: true, isError: resp.Error != nil, httpStatus: http.StatusOK, elapsed: elapsed}
 		responded = true
 		// Keep draining: notifications that arrive after the
 		// response are relayed too (see the doc comment), until
@@ -1621,12 +1681,14 @@ func (g *Gateway) forwardNotification(ctx context.Context, log *slog.Logger, sna
 	if err := snap.backend.Notify(ctx, req.Method, req.Params); err != nil {
 		snap.breaker.RecordFailure()
 		metrics.BreakerState.WithLabelValues(backendName).Set(float64(breakerStateValue(snap.breaker.State())))
+		g.syncTenantBreakerMetrics()
 		metrics.NotificationsTotal.WithLabelValues(backendName, req.Method, "failed").Inc()
 		log.Error("notification forward failed", "error", err)
 		return
 	}
 	snap.breaker.RecordSuccess()
 	metrics.BreakerState.WithLabelValues(backendName).Set(float64(breakerStateValue(snap.breaker.State())))
+	g.syncTenantBreakerMetrics()
 	metrics.NotificationsTotal.WithLabelValues(backendName, req.Method, "forwarded").Inc()
 	log.Info("notification forwarded")
 }

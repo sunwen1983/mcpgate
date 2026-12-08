@@ -1,23 +1,31 @@
 package gateway
 
-// Usage recording and quota enforcement for cloud mode (spec D3).
+// Usage recording and quota enforcement for cloud mode (spec M1 D3,
+// dashboards spec D5).
 //
 // One recorder per gateway, fed from the request path (handleMCP) and
 // flushed to the Slice 1 store in the background:
 //
 //   - record() is called once per served MCP request (tools/call,
 //     tools/list, and every other method the backend answers) with
-//     the outcome and the elapsed time. Unknown methods are ignored:
-//     they are not quota-relevant and their payloads are not counted.
-//     tools/list increments listCalls but never the quota counter.
+//     the API key ID, outcome, and elapsed time. Unknown methods are
+//     ignored: they are not quota-relevant and their payloads are not
+//     counted. tools/list increments listCalls but never the quota
+//     counter. Both usage_daily (per user/server/day) and
+//     key_usage_daily (per key/day) are buffered.
+//   - recordKeyRejection() records per-key rate_limited (429 rate
+//     limit) and wrong_tenant (403) rejections into key_usage_daily
+//     without affecting usage_daily or quota.
 //   - checkQuota() answers from memory: the store total at month
 //     start (base, seeded lazily per user per month) plus calls
 //     recorded since (sinceSync). The store is read at most once per
 //     user per month, never per request; a seed failure fails open
 //     (logs, counts from 0) and retries on the next record/check.
-//   - flush() writes the buffered rows to the store. It runs on a
-//     ticker (10s), when 1,000 calls have buffered, and on Close.
-//     A failed row is re-buffered (never double-counted, never lost);
+//     Quota stays sourced from usage_daily only.
+//   - flush() writes the buffered usage_daily and key_usage_daily
+//     rows to the store in the same batch. It runs on a ticker (10s),
+//     when 1,000 calls have buffered, and on Close. A failed row is
+//     re-buffered independently (never double-counted, never lost);
 //     a failed flush is logged, not fatal to any request.
 //
 // Quota state lives in the store, so a gateway restart re-seeds from
@@ -28,10 +36,12 @@ package gateway
 import (
 	"context"
 	"log/slog"
+	"net/http"
 	"sync"
 	"time"
 
 	"github.com/sunwen1983/mcpgate/internal/cloud"
+	"github.com/sunwen1983/mcpgate/internal/metrics"
 )
 
 // defaultUsageFlushInterval and defaultUsageFlushMaxCalls are the
@@ -39,6 +49,9 @@ import (
 const (
 	defaultUsageFlushInterval = 10 * time.Second
 	defaultUsageFlushMaxCalls = 1000
+
+	keyRejectionRateLimited = "rate_limited"
+	keyRejectionWrongTenant = "wrong_tenant"
 )
 
 // usageKey identifies one usage_daily row.
@@ -48,11 +61,19 @@ type usageKey struct {
 	day      string // "2006-01-02", UTC
 }
 
+// keyUsageKey identifies one key_usage_daily row.
+type keyUsageKey struct {
+	keyID  string
+	userID string
+	day    string // "2006-01-02", UTC
+}
+
 // usageCounters is the buffered delta for one usageKey.
 type usageCounters struct {
 	calls     int
 	listCalls int
 	errors    int
+	http5xx   int
 	totalMS   int64
 }
 
@@ -75,6 +96,7 @@ type usageRecorder struct {
 
 	mu           sync.Mutex
 	pending      map[usageKey]*usageCounters
+	pendingKeys  map[keyUsageKey]*cloud.KeyUsageDelta
 	pendingCalls int
 	months       map[string]map[string]*monthTotal // userID -> "2006-01" -> total
 
@@ -98,17 +120,19 @@ func newUsageRecorder(store cloud.Store, logger *slog.Logger, interval time.Dura
 	if logger == nil {
 		logger = slog.Default()
 	}
+	metrics.CloudUsagePendingCalls.Set(0)
 	return &usageRecorder{
-		store:    store,
-		logger:   logger,
-		interval: interval,
-		maxCalls: maxCalls,
-		pending:  map[usageKey]*usageCounters{},
-		months:   map[string]map[string]*monthTotal{},
-		stopCh:   make(chan struct{}),
-		doneCh:   make(chan struct{}),
-		flushReq: make(chan struct{}, 1),
-		loopOn:   loopOn,
+		store:       store,
+		logger:      logger,
+		interval:    interval,
+		maxCalls:    maxCalls,
+		pending:     map[usageKey]*usageCounters{},
+		pendingKeys: map[keyUsageKey]*cloud.KeyUsageDelta{},
+		months:      map[string]map[string]*monthTotal{},
+		stopCh:      make(chan struct{}),
+		doneCh:      make(chan struct{}),
+		flushReq:    make(chan struct{}, 1),
+		loopOn:      loopOn,
 	}
 }
 
@@ -197,12 +221,21 @@ func (r *usageRecorder) monthTotalLocked(ctx context.Context, userID, month stri
 	return mt
 }
 
-// record counts one served MCP request. method must be the JSON-RPC
-// method ("tools/call", "tools/list", ...); anything else is
+// record counts one MCP request in both usage_daily (per user and
+// server) and key_usage_daily (per API key ID). method must be the
+// JSON-RPC method ("tools/call", "tools/list", ...); anything else is
 // ignored. tools/list increments listCalls only and never the quota
-// counter. at is the request time (UTC month/day are derived from
-// it, so tests can fix the clock).
-func (r *usageRecorder) record(userID, serverID, method string, isError bool, elapsed time.Duration, at time.Time) {
+// counter. httpStatus is the HTTP status code actually sent:
+//
+//   - HTTP 200 + JSON-RPC error (isError=true): errors +1, http_5xx unchanged.
+//   - HTTP 502 (backend transport error): errors +1 AND http_5xx +1.
+//   - HTTP 503 (breaker open / unhealthy): http_5xx +1 ONLY — calls,
+//     listCalls, errors, totalMS, and quota are untouched because the
+//     call was never served.
+//
+// at is the request time (UTC month/day are derived from it, so tests
+// can fix the clock).
+func (r *usageRecorder) record(userID, serverID, keyID, method string, isError bool, httpStatus int, elapsed time.Duration, at time.Time) {
 	var isCall, isList bool
 	switch method {
 	case "tools/call":
@@ -212,18 +245,36 @@ func (r *usageRecorder) record(userID, serverID, method string, isError bool, el
 	default:
 		return
 	}
+	day := at.UTC().Format("2006-01-02")
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	mt := r.monthTotalLocked(context.Background(), userID, at.UTC().Format("2006-01"))
-	key := usageKey{userID: userID, serverID: serverID, day: at.UTC().Format("2006-01-02")}
+	key := usageKey{userID: userID, serverID: serverID, day: day}
 	row, ok := r.pending[key]
 	if !ok {
 		row = &usageCounters{}
 		r.pending[key] = row
 	}
+	if httpStatus == http.StatusServiceUnavailable {
+		// 503 means the call was never served: increment http_5xx only
+		// so quota (calls) and historical errors semantics stay intact.
+		row.http5xx++
+		if keyID != "" {
+			kkey := keyUsageKey{keyID: keyID, userID: userID, day: day}
+			krow, ok := r.pendingKeys[kkey]
+			if !ok {
+				krow = &cloud.KeyUsageDelta{}
+				r.pendingKeys[kkey] = krow
+			}
+			krow.Http5xx++
+		}
+		return
+	}
+	is5xx := httpStatus >= 500
+	mt := r.monthTotalLocked(context.Background(), userID, at.UTC().Format("2006-01"))
 	if isCall {
 		row.calls++
 		r.pendingCalls++
+		metrics.CloudUsagePendingCalls.Set(float64(r.pendingCalls))
 		mt.sinceSync++
 	}
 	if isList {
@@ -232,12 +283,62 @@ func (r *usageRecorder) record(userID, serverID, method string, isError bool, el
 	if isError {
 		row.errors++
 	}
+	if is5xx {
+		row.http5xx++
+	}
 	row.totalMS += elapsed.Milliseconds()
+	if keyID != "" {
+		kkey := keyUsageKey{keyID: keyID, userID: userID, day: day}
+		krow, ok := r.pendingKeys[kkey]
+		if !ok {
+			krow = &cloud.KeyUsageDelta{}
+			r.pendingKeys[kkey] = krow
+		}
+		if isCall {
+			krow.Calls++
+		}
+		if isList {
+			krow.ListCalls++
+		}
+		if isError {
+			krow.Errors++
+		}
+		if is5xx {
+			krow.Http5xx++
+		}
+	}
 	if r.maxCalls > 0 && r.pendingCalls >= r.maxCalls {
 		select {
 		case r.flushReq <- struct{}{}:
 		default: // a flush is already queued
 		}
+	}
+}
+
+// recordKeyRejection counts one per-key rejection (rate_limited or
+// wrong_tenant) into key_usage_daily without affecting usage_daily or
+// quota totals. Quota-exceeded 429s must not call this.
+func (r *usageRecorder) recordKeyRejection(keyID, userID, kind string, at time.Time) {
+	if keyID == "" || userID == "" {
+		return
+	}
+	if kind != keyRejectionRateLimited && kind != keyRejectionWrongTenant {
+		return
+	}
+	day := at.UTC().Format("2006-01-02")
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	kkey := keyUsageKey{keyID: keyID, userID: userID, day: day}
+	krow, ok := r.pendingKeys[kkey]
+	if !ok {
+		krow = &cloud.KeyUsageDelta{}
+		r.pendingKeys[kkey] = krow
+	}
+	switch kind {
+	case keyRejectionRateLimited:
+		krow.RateLimited++
+	case keyRejectionWrongTenant:
+		krow.WrongTenant++
 	}
 }
 
@@ -251,13 +352,13 @@ func (r *usageRecorder) checkQuota(ctx context.Context, userID string, at time.T
 	return mt.base+mt.sinceSync >= cloud.FreeTierMonthlyQuota
 }
 
-// flush writes every buffered row to the store. A row whose write
-// fails is re-buffered (no double count, no loss); the first error
-// is returned. Rows are snapshotted and the buffer cleared up front,
-// so recording never blocks on the store.
+// flush writes every buffered usage_daily and key_usage_daily row to
+// the store. A row whose write fails is re-buffered (no double count,
+// no loss); the first error is returned. Rows are snapshotted and the
+// buffers cleared up front, so recording never blocks on the store.
 func (r *usageRecorder) flush(ctx context.Context) error {
 	r.mu.Lock()
-	if len(r.pending) == 0 {
+	if len(r.pending) == 0 && len(r.pendingKeys) == 0 {
 		r.mu.Unlock()
 		return nil
 	}
@@ -271,6 +372,17 @@ func (r *usageRecorder) flush(ctx context.Context) error {
 	}
 	r.pending = map[usageKey]*usageCounters{}
 	r.pendingCalls = 0
+	metrics.CloudUsagePendingCalls.Set(0)
+
+	type keyRow struct {
+		key keyUsageKey
+		d   cloud.KeyUsageDelta
+	}
+	keyRows := make([]keyRow, 0, len(r.pendingKeys))
+	for k, d := range r.pendingKeys {
+		keyRows = append(keyRows, keyRow{key: k, d: *d})
+	}
+	r.pendingKeys = map[keyUsageKey]*cloud.KeyUsageDelta{}
 	r.mu.Unlock()
 
 	var firstErr error
@@ -283,7 +395,13 @@ func (r *usageRecorder) flush(ctx context.Context) error {
 			}
 			continue
 		}
-		if err := r.store.RecordUsage(ctx, rw.key.userID, rw.key.serverID, day, rw.c.calls, rw.c.listCalls, rw.c.errors, rw.c.totalMS); err != nil {
+		if err := r.store.RecordUsageDelta(ctx, rw.key.userID, rw.key.serverID, day, cloud.UsageDelta{
+			Calls:     rw.c.calls,
+			ListCalls: rw.c.listCalls,
+			Errors:    rw.c.errors,
+			Http5xx:   rw.c.http5xx,
+			TotalMS:   rw.c.totalMS,
+		}); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -297,8 +415,10 @@ func (r *usageRecorder) flush(ctx context.Context) error {
 			dst.calls += rw.c.calls
 			dst.listCalls += rw.c.listCalls
 			dst.errors += rw.c.errors
+			dst.http5xx += rw.c.http5xx
 			dst.totalMS += rw.c.totalMS
 			r.pendingCalls += rw.c.calls
+			metrics.CloudUsagePendingCalls.Set(float64(r.pendingCalls))
 			r.mu.Unlock()
 			continue
 		}
@@ -313,6 +433,40 @@ func (r *usageRecorder) flush(ctx context.Context) error {
 			}
 		}
 		r.mu.Unlock()
+	}
+	for _, krw := range keyRows {
+		day, err := time.Parse("2006-01-02", krw.key.day)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if err := r.store.RecordKeyUsage(ctx, krw.key.keyID, krw.key.userID, day, krw.d); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			// Re-buffer only the failed key_usage_daily row.
+			r.mu.Lock()
+			dst, ok := r.pendingKeys[krw.key]
+			if !ok {
+				dst = &cloud.KeyUsageDelta{}
+				r.pendingKeys[krw.key] = dst
+			}
+			dst.Calls += krw.d.Calls
+			dst.ListCalls += krw.d.ListCalls
+			dst.Errors += krw.d.Errors
+			dst.Http5xx += krw.d.Http5xx
+			dst.RateLimited += krw.d.RateLimited
+			dst.WrongTenant += krw.d.WrongTenant
+			r.mu.Unlock()
+			continue
+		}
+	}
+	if firstErr != nil {
+		metrics.CloudUsageFlushTotal.WithLabelValues("error").Inc()
+	} else {
+		metrics.CloudUsageFlushTotal.WithLabelValues("ok").Inc()
 	}
 	return firstErr
 }

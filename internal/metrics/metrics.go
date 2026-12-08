@@ -25,6 +25,19 @@
 //     outcome (status: forwarded, dropped, failed)
 //   - mcpgate_config_reloads_total{result} — config reload attempts by
 //     outcome (result: applied, rejected)
+//   - mcpgate_cloud_requests_rejected_total{reason} — cloud-mode pre-body
+//     rejected requests by reason (unauthorized, unknown_backend,
+//     wrong_tenant, quota_exceeded)
+//   - mcpgate_cloud_tenant_backends — loaded tenant backends in cloud mode
+//   - mcpgate_cloud_tenant_breakers{state} — tenant backend breaker counts by
+//     state (closed, half_open, open)
+//   - mcpgate_cloud_tenant_breaker_state{user_id,server} — per-tenant-backend
+//     breaker state (0 closed, 1 half-open, 2 open)
+//   - mcpgate_cloud_usage_flush_total{result} — cloud usage flush attempts by
+//     outcome (ok, error)
+//   - mcpgate_cloud_usage_pending_calls — buffered unflushed tools/call count
+//   - mcpgate_cloud_tenant_refresh_total{trigger,result} — tenant registry
+//     refresh attempts by trigger (poke, poll, startup) and outcome (ok, error)
 package metrics
 
 import (
@@ -108,4 +121,46 @@ var (
 		Name: "mcpgate_config_reloads_total",
 		Help: "Config reload attempts by outcome (applied, rejected).",
 	}, []string{"result"})
+
+	CloudRequestsRejected = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "mcpgate_cloud_requests_rejected_total",
+		Help: "Cloud-mode pre-body rejected requests by reason (unauthorized, unknown_backend, wrong_tenant, quota_exceeded).",
+	}, []string{"reason"})
+
+	CloudTenantBackends = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "mcpgate_cloud_tenant_backends",
+		Help: "Current number of loaded tenant backends in cloud mode.",
+	})
+
+	CloudTenantBreakers = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "mcpgate_cloud_tenant_breakers",
+		Help: "Current number of tenant backends in each circuit breaker state (closed, half_open, open).",
+	}, []string{"state"})
+
+	// CloudTenantBreakerState exposes per-tenant-backend circuit breaker state.
+	// Deliberate deviation from M1 D3 (which avoided per-user Prometheus labels):
+	// mcpgate_breaker_state{backend} is keyed only by server name, so same-named
+	// servers across different tenants share one series (spec §0 audit). Keying
+	// by (user_id, server) uniquely identifies each tenant backend (enforced by
+	// UNIQUE(user_id, name) in the store) while keeping cardinality bounded by
+	// tenant backends (<= 5 servers/user, small M1 tenant count).
+	CloudTenantBreakerState = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "mcpgate_cloud_tenant_breaker_state",
+		Help: "Per-tenant-backend circuit breaker state: 0 closed, 1 half-open, 2 open.",
+	}, []string{"user_id", "server"})
+
+	CloudUsageFlushTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "mcpgate_cloud_usage_flush_total",
+		Help: "Cloud usage buffer flush attempts by outcome (ok, error).",
+	}, []string{"result"})
+
+	CloudUsagePendingCalls = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "mcpgate_cloud_usage_pending_calls",
+		Help: "Buffered unflushed tools/call count in cloud mode.",
+	})
+
+	CloudTenantRefreshTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "mcpgate_cloud_tenant_refresh_total",
+		Help: "Tenant registry refresh attempts by trigger (poke, poll, startup) and outcome (ok, error).",
+	}, []string{"trigger", "result"})
 )

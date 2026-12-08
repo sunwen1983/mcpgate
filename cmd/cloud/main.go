@@ -25,6 +25,7 @@ func main() {
 	dbPath := flag.String("db", "", "path to the SQLite tenant store (shared with mcpgate -cloud)")
 	addr := flag.String("addr", ":8081", "listen address for the control plane")
 	gatewayPokeURL := flag.String("gateway-poke-url", "http://127.0.0.1:8080/admin/tenants/reload", "local gateway tenant reload endpoint")
+	gatewayHealthURL := flag.String("gateway-health-url", defaultGatewayHealthURL, "local gateway tenant health endpoint")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
@@ -50,13 +51,18 @@ func main() {
 	defer store.Close()
 
 	opts := Options{
-		Logger:             logger,
-		GitHubClientID:     os.Getenv("MGK_GITHUB_CLIENT_ID"),
-		GitHubClientSecret: os.Getenv("MGK_GITHUB_CLIENT_SECRET"),
-		OAuthCallbackURL:   os.Getenv("MGK_OAUTH_CALLBACK_URL"),
-		GatewayPokeURL:     *gatewayPokeURL,
-		TenantReloadSecret: os.Getenv("MGK_TENANT_RELOAD_SECRET"),
-		PublicBaseURL:      os.Getenv("MGK_PUBLIC_BASE_URL"),
+		Logger:                logger,
+		GitHubClientID:        os.Getenv("MGK_GITHUB_CLIENT_ID"),
+		GitHubClientSecret:    os.Getenv("MGK_GITHUB_CLIENT_SECRET"),
+		OAuthCallbackURL:      os.Getenv("MGK_OAUTH_CALLBACK_URL"),
+		GatewayPokeURL:        *gatewayPokeURL,
+		GatewayHealthURL:      *gatewayHealthURL,
+		TenantReloadSecret:    os.Getenv("MGK_TENANT_RELOAD_SECRET"),
+		PublicBaseURL:         os.Getenv("MGK_PUBLIC_BASE_URL"),
+		OperatorWebhookURL:    os.Getenv("MGK_OPERATOR_WEBHOOK_URL"),
+		OperatorWebhookFormat: os.Getenv("MGK_OPERATOR_WEBHOOK_FORMAT"),
+		OperatorKey:           os.Getenv("MGK_OPERATOR_KEY"),
+		OperatorGitHubIDs:     os.Getenv("MGK_OPERATOR_GITHUB_IDS"),
 	}
 	if opts.GitHubClientID == "" || opts.GitHubClientSecret == "" || opts.OAuthCallbackURL == "" {
 		logger.Warn("GitHub OAuth env vars incomplete: /auth/github/* will return 503")
@@ -66,6 +72,9 @@ func main() {
 	}
 
 	handler := NewServer(store, opts)
+	stopBackground := handler.StartBackground(context.Background())
+	defer stopBackground()
+
 	httpServer := &http.Server{
 		Addr:         *addr,
 		Handler:      handler,
@@ -79,6 +88,7 @@ func main() {
 	go func() {
 		<-shutdown
 		logger.Info("shutting down cloud control plane")
+		stopBackground()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = httpServer.Shutdown(ctx)

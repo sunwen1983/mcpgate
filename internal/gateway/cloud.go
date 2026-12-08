@@ -83,6 +83,10 @@ type CloudOptions struct {
 	// 1918, CGNAT, or link-local addresses. Slice 4 may replace
 	// this gateway-wide knob with a per-server demo flag.
 	AllowLoopbackUpstreams bool
+	// Now overrides the clock in cloud mode (defaults to time.Now).
+	// Tests inject a fake clock to exercise health window expiry and
+	// circuit breaker cooldown transitions.
+	Now func() time.Time
 }
 
 // cloudSetup bundles the store and options for the shared constructor.
@@ -175,6 +179,7 @@ func (g *Gateway) snapshotTenant(userID, serverName string) (backendSnapshot, bo
 		cache:    st.cache,
 		health:   st.health,
 		serverID: st.serverID,
+		tracker:  st.tracker,
 	}, true
 }
 
@@ -242,10 +247,12 @@ func (g *Gateway) tenantNameInUseLocked(server string) bool {
 // Clients for new/changed servers are built before the swap, so a
 // build failure skips that server (logged) instead of rejecting the
 // whole refresh — and a failed rebuild leaves the old client serving.
+// trigger is one of "startup", "poke", or "poll" for metrics.
 // It returns the tenant backend count after the refresh.
-func (g *Gateway) refreshTenants(ctx context.Context) (int, error) {
+func (g *Gateway) refreshTenants(ctx context.Context, trigger string) (int, error) {
 	servers, err := g.cloudStore.AllServers(ctx)
 	if err != nil {
+		metrics.CloudTenantRefreshTotal.WithLabelValues(trigger, "error").Inc()
 		return 0, err
 	}
 	desired := make(map[tenantKey]*cloud.Server, len(servers))
@@ -314,6 +321,9 @@ func (g *Gateway) refreshTenants(ctx context.Context) (int, error) {
 			_ = st.backend.Close()
 			delete(g.tenantBackends, k)
 			delete(g.tenantFingerprints, k)
+			if !wanted {
+				metrics.CloudTenantBreakerState.DeleteLabelValues(k.userID, k.server)
+			}
 			if !g.tenantNameInUseLocked(k.server) {
 				metrics.BreakerState.DeleteLabelValues(k.server)
 				metrics.BackendHealth.DeleteLabelValues(k.server)
@@ -326,14 +336,18 @@ func (g *Gateway) refreshTenants(ctx context.Context) (int, error) {
 		st := &backendState{
 			cfg:      toBuild[k],
 			backend:  be,
-			breaker:  breaker.New(tenantBreakerThreshold, tenantBreakerCooldown),
+			breaker:  breaker.NewWithClock(tenantBreakerThreshold, tenantBreakerCooldown, g.now),
 			cache:    g.newCacheStore(),
 			serverID: srv.ID,
+			tracker:  newTenantHealthTracker(),
 		}
 		g.tenantBackends[k] = st
 		g.tenantFingerprints[k] = tenantFingerprint(srv)
 		metrics.BreakerState.WithLabelValues(k.server).Set(0)
 	}
+	metrics.CloudTenantBackends.Set(float64(len(g.tenantBackends)))
+	g.syncTenantBreakerMetricsLocked()
+	metrics.CloudTenantRefreshTotal.WithLabelValues(trigger, "ok").Inc()
 	return len(g.tenantBackends), nil
 }
 
@@ -352,7 +366,7 @@ func (g *Gateway) tenantPollLoop() {
 		case <-g.tenantStop:
 			return
 		case <-ticker.C:
-			if _, err := g.refreshTenants(context.Background()); err != nil {
+			if _, err := g.refreshTenants(context.Background(), "poll"); err != nil {
 				g.logger.Warn("tenant refresh failed", "error", err)
 			}
 		}
@@ -402,7 +416,7 @@ func (g *Gateway) handleTenantReload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing or invalid reload secret", http.StatusUnauthorized)
 		return
 	}
-	n, err := g.refreshTenants(r.Context())
+	n, err := g.refreshTenants(r.Context(), "poke")
 	if err != nil {
 		g.logger.Warn("tenant reload failed", "error", err)
 		w.Header().Set("Content-Type", "application/json")
