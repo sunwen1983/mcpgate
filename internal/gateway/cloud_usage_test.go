@@ -11,10 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/sunwen1983/mcpgate/internal/backend"
 	"github.com/sunwen1983/mcpgate/internal/cloud"
 	"github.com/sunwen1983/mcpgate/internal/config"
 	"github.com/sunwen1983/mcpgate/internal/gateway"
+	"github.com/sunwen1983/mcpgate/internal/metrics"
 )
 
 const callBody = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tool-a","arguments":{}}}`
@@ -357,5 +360,580 @@ func TestCloudSSRFRefreshKeepsOSSPath(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "tool-local") {
 		t.Fatalf("OSS localhost body = %s, want tool-local", data)
+	}
+}
+
+// keyUsageByID reads flushed key_usage_daily rows for userID on today's
+// UTC day, indexed by key ID.
+func (f *cloudFixture) keyUsageByID(t *testing.T, userID string, day time.Time) map[string]cloud.KeyUsageRow {
+	t.Helper()
+	rows, err := f.store.KeyUsageForUser(context.Background(), userID, day, day)
+	if err != nil {
+		t.Fatalf("KeyUsageForUser: %v", err)
+	}
+	out := make(map[string]cloud.KeyUsageRow, len(rows))
+	for _, r := range rows {
+		out[r.KeyID] = r
+	}
+	return out
+}
+
+// TestCloudKeyUsageAttribution is Slice D5 acceptance #1:
+// 7 tools/call + 2 tools/list with key K1 and 3 tools/call with K2 →
+// after flush, K1 has calls=7, list_calls=2 and K2 has calls=3;
+// usage_daily totals are unchanged (calls=10, list_calls=2).
+func TestCloudKeyUsageAttribution(t *testing.T) {
+	f := newCloudFixture(t, cloudTestOpts())
+	ctx := context.Background()
+	u, err := f.store.CreateUser(ctx, 1, "alice", "")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	plain1, k1, err := f.store.CreateAPIKey(ctx, u.ID, "k1")
+	if err != nil {
+		t.Fatalf("CreateAPIKey k1: %v", err)
+	}
+	plain2, k2, err := f.store.CreateAPIKey(ctx, u.ID, "k2")
+	if err != nil {
+		t.Fatalf("CreateAPIKey k2: %v", err)
+	}
+	f.addServer(t, u.ID, "srv", "http://fake-a", "tool-a")
+	if status := f.poke(t, "reload-secret-123"); status != http.StatusOK {
+		t.Fatalf("poke = %d, want 200", status)
+	}
+	srvID := usageServerID(t, f.store, u.ID, "srv")
+
+	for i := 0; i < 7; i++ {
+		if status, _ := f.call(t, plain1, u.ID, "srv", callBody); status != http.StatusOK {
+			t.Fatalf("K1 call %d = %d, want 200", i, status)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if status, _ := f.listTools(t, plain1, u.ID, "srv"); status != http.StatusOK {
+			t.Fatalf("K1 list %d = %d, want 200", i, status)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		if status, _ := f.call(t, plain2, u.ID, "srv", callBody); status != http.StatusOK {
+			t.Fatalf("K2 call %d = %d, want 200", i, status)
+		}
+	}
+
+	f.flushUsage(t)
+	now := time.Now()
+	byKey := f.keyUsageByID(t, u.ID, now)
+	r1 := byKey[k1.ID]
+	if r1.Calls != 7 || r1.ListCalls != 2 || r1.Errors != 0 || r1.RateLimited != 0 || r1.WrongTenant != 0 {
+		t.Fatalf("K1 key_usage_daily = %+v, want calls=7 list_calls=2", r1)
+	}
+	r2 := byKey[k2.ID]
+	if r2.Calls != 3 || r2.ListCalls != 0 || r2.Errors != 0 || r2.RateLimited != 0 || r2.WrongTenant != 0 {
+		t.Fatalf("K2 key_usage_daily = %+v, want calls=3 list_calls=0", r2)
+	}
+	calls, lists, errs, _ := f.usageDay(t, u.ID, srvID, now)
+	if calls != 10 || lists != 2 || errs != 0 {
+		t.Fatalf("usage_daily = calls %d lists %d errors %d, want 10, 2, 0", calls, lists, errs)
+	}
+}
+
+// TestCloudKeyUsageWrongTenant is Slice D5 acceptance #2:
+// Key of user A on B's existing server → 403, and key_usage_daily for
+// A's key has wrong_tenant=1. B's rows are untouched.
+func TestCloudKeyUsageWrongTenant(t *testing.T) {
+	f := newCloudFixture(t, cloudTestOpts())
+	ctx := context.Background()
+	userA, keyA := f.addUser(t, 1, "alice")
+	userB, _ := f.addUser(t, 2, "bob")
+	f.addServer(t, userB, "srv", "http://fake-b", "tool-b")
+	if status := f.poke(t, "reload-secret-123"); status != http.StatusOK {
+		t.Fatalf("poke = %d, want 200", status)
+	}
+	_, keyRecA, err := f.store.UserByKeyHash(ctx, cloud.HashAPIKey(keyA))
+	if err != nil {
+		t.Fatalf("UserByKeyHash: %v", err)
+	}
+	srvB := usageServerID(t, f.store, userB, "srv")
+
+	if status, _ := f.call(t, keyA, userB, "srv", callBody); status != http.StatusForbidden {
+		t.Fatalf("A's key on B's server = %d, want 403", status)
+	}
+
+	f.flushUsage(t)
+	now := time.Now()
+	byKeyA := f.keyUsageByID(t, userA, now)
+	rA := byKeyA[keyRecA.ID]
+	if rA.WrongTenant != 1 || rA.Calls != 0 || rA.ListCalls != 0 || rA.RateLimited != 0 {
+		t.Fatalf("A's key_usage_daily = %+v, want wrong_tenant=1 only", rA)
+	}
+	if byKeyB := f.keyUsageByID(t, userB, now); len(byKeyB) != 0 {
+		t.Fatalf("B's key_usage_daily = %+v, want empty (untouched)", byKeyB)
+	}
+	if calls, lists, errs, _ := f.usageDay(t, userB, srvB, now); calls != 0 || lists != 0 || errs != 0 {
+		t.Fatalf("B's usage_daily = (%d, %d, %d), want all zeros", calls, lists, errs)
+	}
+}
+
+// TestCloudKeyUsageRateLimited is Slice D5 acceptance #3:
+// Exhausting the rate limit (burst 20 + 1) → rate_limited >= 1 for that key id.
+func TestCloudKeyUsageRateLimited(t *testing.T) {
+	f := newCloudFixture(t, cloudTestOpts())
+	ctx := context.Background()
+	userA, keyA := f.addUser(t, 1, "alice")
+	f.addServer(t, userA, "srv", "http://fake-a", "tool-a")
+	if status := f.poke(t, "reload-secret-123"); status != http.StatusOK {
+		t.Fatalf("poke = %d, want 200", status)
+	}
+	_, keyRecA, err := f.store.UserByKeyHash(ctx, cloud.HashAPIKey(keyA))
+	if err != nil {
+		t.Fatalf("UserByKeyHash: %v", err)
+	}
+
+	got429 := 0
+	for i := 0; i < 21; i++ {
+		status, _ := f.call(t, keyA, userA, "srv", listBody)
+		if status == http.StatusTooManyRequests {
+			got429++
+		}
+	}
+	if got429 < 1 {
+		t.Fatalf("got %d 429s in 21 rapid calls (burst 20), want >= 1", got429)
+	}
+
+	f.flushUsage(t)
+	byKey := f.keyUsageByID(t, userA, time.Now())
+	if r := byKey[keyRecA.ID]; r.RateLimited < 1 {
+		t.Fatalf("key_usage_daily for %s = %+v, want rate_limited >= 1", keyRecA.ID, r)
+	}
+}
+
+// TestCloudKeyUsageQuotaExceededNotRateLimited is Slice D5 acceptance #4:
+// Quota-exceeded 429s do NOT increment rate_limited.
+func TestCloudKeyUsageQuotaExceededNotRateLimited(t *testing.T) {
+	f := newCloudFixture(t, cloudTestOpts())
+	ctx := context.Background()
+	userA, keyA := f.addUser(t, 1, "alice")
+	f.addServer(t, userA, "srv", "http://fake-a", "tool-a")
+	if status := f.poke(t, "reload-secret-123"); status != http.StatusOK {
+		t.Fatalf("poke = %d, want 200", status)
+	}
+	srvID := usageServerID(t, f.store, userA, "srv")
+	if err := f.store.RecordUsage(ctx, userA, srvID, time.Now(), cloud.FreeTierMonthlyQuota, 0, 0, 0); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+	_, keyRecA, err := f.store.UserByKeyHash(ctx, cloud.HashAPIKey(keyA))
+	if err != nil {
+		t.Fatalf("UserByKeyHash: %v", err)
+	}
+
+	status, resp := f.call(t, keyA, userA, "srv", callBody)
+	if status != http.StatusTooManyRequests || resp.Error == nil || !strings.Contains(resp.Error.Message, "quota exceeded") {
+		t.Fatalf("over-quota call = %d %+v, want 429 quota exceeded", status, resp.Error)
+	}
+
+	f.flushUsage(t)
+	byKey := f.keyUsageByID(t, userA, time.Now())
+	if r := byKey[keyRecA.ID]; r.RateLimited != 0 {
+		t.Fatalf("quota-exceeded incremented rate_limited to %d, want 0", r.RateLimited)
+	}
+}
+
+// cloudRejectedCount reads the current value of
+// mcpgate_cloud_requests_rejected_total{reason=...} from the default
+// Prometheus gatherer (0 if not yet emitted).
+func cloudRejectedCount(t *testing.T, reason string) float64 {
+	t.Helper()
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != "mcpgate_cloud_requests_rejected_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "reason" && l.GetValue() == reason {
+					return m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// TestCloudRejectionCounterLabels is Slice D5 acceptance #5:
+// mcpgate_cloud_requests_rejected_total{reason} increments for each of
+// 401/404/403/quota, does not increment for rate limits, and carries
+// only the "reason" label (no user or key label).
+func TestCloudRejectionCounterLabels(t *testing.T) {
+	// Ensure the exported CounterVec exists in internal/metrics.
+	var _ *prometheus.CounterVec = metrics.CloudRequestsRejected
+
+	f := newCloudFixture(t, cloudTestOpts())
+	ctx := context.Background()
+	userA, keyA := f.addUser(t, 1, "alice")
+	userB, keyB := f.addUser(t, 2, "bob")
+	f.addServer(t, userA, "srv", "http://fake-a", "tool-a")
+	f.addServer(t, userB, "srv", "http://fake-b", "tool-b")
+	if status := f.poke(t, "reload-secret-123"); status != http.StatusOK {
+		t.Fatalf("poke = %d, want 200", status)
+	}
+
+	reasons := []string{"unauthorized", "unknown_backend", "wrong_tenant", "quota_exceeded"}
+	before := make(map[string]float64, len(reasons))
+	for _, r := range reasons {
+		before[r] = cloudRejectedCount(t, r)
+	}
+
+	// 401 unauthorized
+	if status, _ := f.call(t, "mgk_invalid0000000000000000000000", userA, "srv", callBody); status != http.StatusUnauthorized {
+		t.Fatalf("401 test got %d, want 401", status)
+	}
+	// 404 unknown_backend
+	if status, _ := f.call(t, keyA, userA, "no-such-server", callBody); status != http.StatusNotFound {
+		t.Fatalf("404 test got %d, want 404", status)
+	}
+	// 403 wrong_tenant
+	if status, _ := f.call(t, keyA, userB, "srv", callBody); status != http.StatusForbidden {
+		t.Fatalf("403 test got %d, want 403", status)
+	}
+	// 429 quota_exceeded
+	srvB := usageServerID(t, f.store, userB, "srv")
+	if err := f.store.RecordUsage(ctx, userB, srvB, time.Now(), cloud.FreeTierMonthlyQuota, 0, 0, 0); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+	if status, _ := f.call(t, keyB, userB, "srv", callBody); status != http.StatusTooManyRequests {
+		t.Fatalf("quota 429 test got %d, want 429", status)
+	}
+
+	// 429 rate_limited (must NOT increment any CloudRequestsRejected reason)
+	for i := 0; i < 21; i++ {
+		f.call(t, keyA, userA, "srv", listBody)
+	}
+
+	for _, r := range reasons {
+		got := cloudRejectedCount(t, r) - before[r]
+		if got != 1 {
+			t.Errorf("mcpgate_cloud_requests_rejected_total{reason=%q} delta = %v, want 1", r, got)
+		}
+	}
+
+	// Assert the exact label set: only "reason", never "user" or "key".
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	found := false
+	for _, mf := range mfs {
+		if mf.GetName() != "mcpgate_cloud_requests_rejected_total" {
+			continue
+		}
+		found = true
+		if len(mf.GetMetric()) == 0 {
+			t.Fatal("mcpgate_cloud_requests_rejected_total has no metric samples")
+		}
+		for _, m := range mf.GetMetric() {
+			labels := m.GetLabel()
+			if len(labels) != 1 || labels[0].GetName() != "reason" {
+				t.Fatalf("unexpected label set on mcpgate_cloud_requests_rejected_total: %v (want only [reason])", labels)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("mcpgate_cloud_requests_rejected_total not found in DefaultGatherer")
+	}
+}
+
+// TestOSSModeNoRecorderOrCloudCounters is Slice D5 acceptance #6:
+// OSS mode makes no recorder calls and increments no new cloud counters.
+func TestOSSModeNoRecorderOrCloudCounters(t *testing.T) {
+	cfg := &config.Config{
+		Listen:           ":0",
+		DefaultRateLimit: config.RateLimit{Rate: 1, Burst: 1},
+		Backends: []config.Backend{{
+			Name:      "local",
+			Transport: "http",
+			URL:       "http://127.0.0.1:9/echo",
+		}},
+		APIKeys: []config.APIKey{{Key: "oss-key", Name: "oss"}},
+	}
+	g := gateway.NewTestGateway(t, cfg, func(c config.Backend) (backend.Backend, error) {
+		return toolsBackend("tool-local"), nil
+	})
+	srv := httptest.NewServer(g)
+	t.Cleanup(srv.Close)
+
+	reasons := []string{"unauthorized", "unknown_backend", "wrong_tenant", "quota_exceeded"}
+	before := make(map[string]float64, len(reasons))
+	for _, r := range reasons {
+		before[r] = cloudRejectedCount(t, r)
+	}
+
+	// 401 unauthorized
+	if status, _, _ := post(t, srv, "/mcp/local", "wrong-key", callBody); status != http.StatusUnauthorized {
+		t.Fatalf("OSS 401 = %d, want 401", status)
+	}
+	// 200 ok (consumes the 1-token burst)
+	if status, _, _ := post(t, srv, "/mcp/local", "oss-key", callBody); status != http.StatusOK {
+		t.Fatalf("OSS 200 = %d, want 200", status)
+	}
+	// 429 rate limited
+	if status, _, _ := post(t, srv, "/mcp/local", "oss-key", callBody); status != http.StatusTooManyRequests {
+		t.Fatalf("OSS 429 = %d, want 429", status)
+	}
+	// 404 unknown backend (use a separate key with burst)
+	cfg2 := &config.Config{
+		Listen:           ":0",
+		DefaultRateLimit: config.RateLimit{Rate: 100, Burst: 100},
+		Backends:         cfg.Backends,
+		APIKeys:          cfg.APIKeys,
+	}
+	srv2 := gateway.NewTestServer(t, cfg2, toolsBackend("tool-local"))
+	t.Cleanup(srv2.Close)
+	if status, _, _ := post(t, srv2, "/mcp/does-not-exist", "oss-key", listBody); status != http.StatusNotFound {
+		t.Fatalf("OSS 404 = %d, want 404", status)
+	}
+
+	// FlushUsageForTest is a safe no-op when no recorder exists.
+	if err := g.FlushUsageForTest(context.Background()); err != nil {
+		t.Fatalf("OSS FlushUsageForTest: %v", err)
+	}
+
+	for _, r := range reasons {
+		if delta := cloudRejectedCount(t, r) - before[r]; delta != 0 {
+			t.Errorf("OSS mode incremented mcpgate_cloud_requests_rejected_total{reason=%q} by %v, want 0", r, delta)
+		}
+	}
+}
+
+// usageRowForDay reads the single flushed usage_daily row for userID/serverID
+// on day via UsageRange (including Http5xx).
+func (f *cloudFixture) usageRowForDay(t *testing.T, userID, serverID string, day time.Time) cloud.UsageRow {
+	t.Helper()
+	rows, err := f.store.UsageRange(context.Background(), userID, serverID, day, day)
+	if err != nil {
+		t.Fatalf("UsageRange: %v", err)
+	}
+	if len(rows) == 0 {
+		return cloud.UsageRow{ServerID: serverID, Day: day.UTC().Format("2006-01-02")}
+	}
+	return rows[0]
+}
+
+// TestCloudUsageJSONRPCErrorNot5xx is Slice D5b acceptance #1 + #4:
+// a JSON-RPC error response (HTTP 200) increments errors=1 with http_5xx=0
+// in both usage_daily and key_usage_daily.
+func TestCloudUsageJSONRPCErrorNot5xx(t *testing.T) {
+	f := newCloudFixture(t, cloudTestOpts())
+	ctx := context.Background()
+	userID, key := f.addUser(t, 1, "alice")
+	_, keyRec, err := f.store.UserByKeyHash(ctx, cloud.HashAPIKey(key))
+	if err != nil {
+		t.Fatalf("UserByKeyHash: %v", err)
+	}
+	f.addServer(t, userID, "srv", "http://fake-a", "tool-a")
+	if status := f.poke(t, "reload-secret-123"); status != http.StatusOK {
+		t.Fatalf("poke = %d, want 200", status)
+	}
+	srvID := usageServerID(t, f.store, userID, "srv")
+	fb := f.fakes["http://fake-a"]
+	fb.resp = func(req *backend.Request) *backend.Response {
+		return &backend.Response{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &backend.Error{Code: -32602, Message: "invalid params"},
+		}
+	}
+
+	status, resp := f.call(t, key, userID, "srv", callBody)
+	if status != http.StatusOK {
+		t.Fatalf("JSON-RPC error status = %d, want 200", status)
+	}
+	if resp.Error == nil {
+		t.Fatal("expected JSON-RPC error payload, got nil")
+	}
+
+	f.flushUsage(t)
+	now := time.Now()
+	row := f.usageRowForDay(t, userID, srvID, now)
+	if row.Calls != 1 || row.Errors != 1 || row.Http5xx != 0 {
+		t.Fatalf("usage_daily = %+v, want calls=1 errors=1 http_5xx=0", row)
+	}
+	byKey := f.keyUsageByID(t, userID, now)
+	krow := byKey[keyRec.ID]
+	if krow.Calls != 1 || krow.Errors != 1 || krow.Http5xx != 0 {
+		t.Fatalf("key_usage_daily = %+v, want calls=1 errors=1 http_5xx=0", krow)
+	}
+}
+
+// TestCloudUsageBackend502CountsErrorsAnd5xx is Slice D5b acceptance #2 + #4:
+// a backend transport error (HTTP 502) increments errors=1 AND http_5xx=1
+// in both usage_daily and key_usage_daily.
+func TestCloudUsageBackend502CountsErrorsAnd5xx(t *testing.T) {
+	f := newCloudFixture(t, cloudTestOpts())
+	ctx := context.Background()
+	userID, key := f.addUser(t, 1, "alice")
+	_, keyRec, err := f.store.UserByKeyHash(ctx, cloud.HashAPIKey(key))
+	if err != nil {
+		t.Fatalf("UserByKeyHash: %v", err)
+	}
+	f.addServer(t, userID, "srv", "http://fake-a", "tool-a")
+	if status := f.poke(t, "reload-secret-123"); status != http.StatusOK {
+		t.Fatalf("poke = %d, want 200", status)
+	}
+	srvID := usageServerID(t, f.store, userID, "srv")
+	f.fakes["http://fake-a"].err = errors.New("connection refused")
+
+	status, _ := f.call(t, key, userID, "srv", callBody)
+	if status != http.StatusBadGateway {
+		t.Fatalf("backend error status = %d, want 502", status)
+	}
+
+	f.flushUsage(t)
+	now := time.Now()
+	row := f.usageRowForDay(t, userID, srvID, now)
+	if row.Calls != 1 || row.Errors != 1 || row.Http5xx != 1 {
+		t.Fatalf("usage_daily = %+v, want calls=1 errors=1 http_5xx=1", row)
+	}
+	byKey := f.keyUsageByID(t, userID, now)
+	krow := byKey[keyRec.ID]
+	if krow.Calls != 1 || krow.Errors != 1 || krow.Http5xx != 1 {
+		t.Fatalf("key_usage_daily = %+v, want calls=1 errors=1 http_5xx=1", krow)
+	}
+}
+
+// TestCloudUsageBreakerOpen503AndKeyAttribution is Slice D5b acceptance #3 + #4:
+// 5 backend failures trip the breaker open; a subsequent call returns 503 and
+// records http_5xx+1 ONLY (calls, errors, and QuotaForUser are unchanged),
+// attributed to the calling key's row in key_usage_daily.
+func TestCloudUsageBreakerOpen503AndKeyAttribution(t *testing.T) {
+	f := newCloudFixture(t, cloudTestOpts())
+	ctx := context.Background()
+	u, err := f.store.CreateUser(ctx, 1, "alice", "")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	plain1, k1, err := f.store.CreateAPIKey(ctx, u.ID, "k1")
+	if err != nil {
+		t.Fatalf("CreateAPIKey k1: %v", err)
+	}
+	plain2, k2, err := f.store.CreateAPIKey(ctx, u.ID, "k2")
+	if err != nil {
+		t.Fatalf("CreateAPIKey k2: %v", err)
+	}
+	f.addServer(t, u.ID, "srv", "http://fake-a", "tool-a")
+	if status := f.poke(t, "reload-secret-123"); status != http.StatusOK {
+		t.Fatalf("poke = %d, want 200", status)
+	}
+	srvID := usageServerID(t, f.store, u.ID, "srv")
+	f.fakes["http://fake-a"].err = errors.New("upstream down")
+
+	// 5 failures with K1 trip the tenant breaker (threshold=5).
+	for i := 0; i < 5; i++ {
+		status, _ := f.call(t, plain1, u.ID, "srv", callBody)
+		if status != http.StatusBadGateway {
+			t.Fatalf("failure %d status = %d, want 502", i+1, status)
+		}
+	}
+	f.flushUsage(t)
+	now := time.Now()
+	beforeRow := f.usageRowForDay(t, u.ID, srvID, now)
+	if beforeRow.Calls != 5 || beforeRow.Errors != 5 || beforeRow.Http5xx != 5 {
+		t.Fatalf("before 503 usage_daily = %+v, want calls=5 errors=5 http_5xx=5", beforeRow)
+	}
+	beforeQuota, err := f.store.QuotaForUser(ctx, u.ID, now)
+	if err != nil || beforeQuota != 5 {
+		t.Fatalf("before 503 QuotaForUser = (%d, %v), want 5", beforeQuota, err)
+	}
+
+	// 6th call (K1) hits the open breaker -> 503.
+	if status, _ := f.call(t, plain1, u.ID, "srv", callBody); status != http.StatusServiceUnavailable {
+		t.Fatalf("open-breaker call with K1 = %d, want 503", status)
+	}
+	f.flushUsage(t)
+	afterK1 := f.usageRowForDay(t, u.ID, srvID, now)
+	if afterK1.Http5xx != beforeRow.Http5xx+1 {
+		t.Fatalf("after K1 503 http_5xx = %d, want %d", afterK1.Http5xx, beforeRow.Http5xx+1)
+	}
+	if afterK1.Errors != beforeRow.Errors {
+		t.Fatalf("after K1 503 errors = %d, want unchanged %d", afterK1.Errors, beforeRow.Errors)
+	}
+	if afterK1.Calls != beforeRow.Calls {
+		t.Fatalf("after K1 503 calls = %d, want unchanged %d", afterK1.Calls, beforeRow.Calls)
+	}
+	afterQuota, err := f.store.QuotaForUser(ctx, u.ID, now)
+	if err != nil || afterQuota != beforeQuota {
+		t.Fatalf("after K1 503 QuotaForUser = (%d, %v), want unchanged %d", afterQuota, err, beforeQuota)
+	}
+	byKey := f.keyUsageByID(t, u.ID, now)
+	if r := byKey[k1.ID]; r.Calls != 5 || r.Errors != 5 || r.Http5xx != 6 {
+		t.Fatalf("K1 key_usage_daily after 503 = %+v, want calls=5 errors=5 http_5xx=6", r)
+	}
+
+	// 7th call (K2) hits the open breaker -> 503 lands on K2's row ONLY.
+	if status, _ := f.call(t, plain2, u.ID, "srv", callBody); status != http.StatusServiceUnavailable {
+		t.Fatalf("open-breaker call with K2 = %d, want 503", status)
+	}
+	f.flushUsage(t)
+	afterK2 := f.usageRowForDay(t, u.ID, srvID, now)
+	if afterK2.Calls != 5 || afterK2.Errors != 5 || afterK2.Http5xx != 7 {
+		t.Fatalf("after K2 503 usage_daily = %+v, want calls=5 errors=5 http_5xx=7", afterK2)
+	}
+	afterQuota2, err := f.store.QuotaForUser(ctx, u.ID, now)
+	if err != nil || afterQuota2 != beforeQuota {
+		t.Fatalf("after K2 503 QuotaForUser = (%d, %v), want unchanged %d", afterQuota2, err, beforeQuota)
+	}
+	byKey = f.keyUsageByID(t, u.ID, now)
+	if r := byKey[k2.ID]; r.Calls != 0 || r.ListCalls != 0 || r.Errors != 0 || r.Http5xx != 1 {
+		t.Fatalf("K2 key_usage_daily after 503 = %+v, want calls=0 list_calls=0 errors=0 http_5xx=1", r)
+	}
+}
+
+// TestCloudUsageSSE502AndJSONRPCError checks the SSE streaming call sites:
+// a stream that fails to start returns 502 (errors+1, http_5xx+1), whereas a
+// JSON-RPC error delivered over an established 200 SSE stream increments
+// errors+1 without incrementing http_5xx.
+func TestCloudUsageSSE502AndJSONRPCError(t *testing.T) {
+	f := newCloudFixture(t, cloudTestOpts())
+	ctx := context.Background()
+	userID, key := f.addUser(t, 1, "alice")
+	_, keyRec, err := f.store.UserByKeyHash(ctx, cloud.HashAPIKey(key))
+	if err != nil {
+		t.Fatalf("UserByKeyHash: %v", err)
+	}
+	f.addServer(t, userID, "srv", "http://fake-a", "tool-a")
+	if status := f.poke(t, "reload-secret-123"); status != http.StatusOK {
+		t.Fatalf("poke = %d, want 200", status)
+	}
+	srvID := usageServerID(t, f.store, userID, "srv")
+	fb := f.fakes["http://fake-a"]
+
+	// 1. Stream fails to start -> HTTP 502.
+	fb.err = errors.New("dial failed")
+	status, _, _ := postAccept(t, f.srv, "/mcp/"+userID+"/srv", key, callBody, "text/event-stream")
+	if status != http.StatusBadGateway {
+		t.Fatalf("SSE start error status = %d, want 502", status)
+	}
+	fb.err = nil
+
+	// 2. Stream succeeds with HTTP 200 carrying a JSON-RPC error payload.
+	fb.streamEvents = [][]byte{
+		[]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad args"}}`),
+	}
+	status, _, _ = postAccept(t, f.srv, "/mcp/"+userID+"/srv", key, callBody, "text/event-stream")
+	if status != http.StatusOK {
+		t.Fatalf("SSE JSON-RPC error status = %d, want 200", status)
+	}
+	fb.waitStreamClosed(t)
+
+	f.flushUsage(t)
+	now := time.Now()
+	row := f.usageRowForDay(t, userID, srvID, now)
+	if row.Calls != 2 || row.Errors != 2 || row.Http5xx != 1 {
+		t.Fatalf("usage_daily after SSE 502 + SSE 200 rpc_error = %+v, want calls=2 errors=2 http_5xx=1", row)
+	}
+	byKey := f.keyUsageByID(t, userID, now)
+	if krow := byKey[keyRec.ID]; krow.Calls != 2 || krow.Errors != 2 || krow.Http5xx != 1 {
+		t.Fatalf("key_usage_daily after SSE 502 + SSE 200 rpc_error = %+v, want calls=2 errors=2 http_5xx=1", krow)
 	}
 }

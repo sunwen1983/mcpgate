@@ -42,8 +42,10 @@ type Options struct {
 	// gateway reload pokes.
 	HTTPClient *http.Client
 
-	// Gateway reload poke endpoint and shared machine-local secret.
+	// Gateway reload poke endpoint, health snapshot endpoint (default
+	// http://127.0.0.1:8080/admin/tenants/health), and shared machine-local secret.
 	GatewayPokeURL     string
+	GatewayHealthURL   string
 	TenantReloadSecret string
 
 	// DemoServerURL is the operator-configured loopback URL for the
@@ -62,6 +64,35 @@ type Options struct {
 
 	// Now overrides the clock (default time.Now).
 	Now func() time.Time
+
+	// PruneInterval is how often the daily usage retention pruner checks
+	// whether the UTC day has changed. Zero means the 1h default; negative
+	// disables the background pruner loop.
+	PruneInterval time.Duration
+
+	// AlertInterval is how often the alert evaluator runs a tick. Zero means
+	// the 60s default; negative disables the background evaluator loop.
+	AlertInterval time.Duration
+
+	// WebhookTransport optionally overrides the outbound HTTP transport used
+	// by the alert webhook sender (tests only; nil uses cloud.SSRFResolver).
+	WebhookTransport *http.Transport
+
+	// OperatorWebhookURL and OperatorWebhookFormat configure the optional
+	// operator alert webhook from env (MGK_OPERATOR_WEBHOOK_URL and
+	// MGK_OPERATOR_WEBHOOK_FORMAT, default "json"). The URL is a secret and
+	// must never be logged or returned in any response.
+	OperatorWebhookURL    string
+	OperatorWebhookFormat string
+
+	// OperatorKey is the shared operator API secret from env
+	// (MGK_OPERATOR_KEY). Empty disables key auth (fail closed). Must never
+	// be logged or returned in any response.
+	OperatorKey string
+	// OperatorGitHubIDs is a comma-separated list of numeric GitHub user IDs
+	// from env (MGK_OPERATOR_GITHUB_IDS) allowed to access operator routes
+	// via a GitHub session. Empty disables operator session auth (fail closed).
+	OperatorGitHubIDs string
 }
 
 // Server is the mcpgate Cloud control plane HTTP handler.
@@ -72,12 +103,19 @@ type Server struct {
 	githubAPIBaseURL   string
 	httpClient         *http.Client
 	gatewayPokeURL     string
+	gatewayHealthURL   string
 	tenantReloadSecret string
+	operatorKey        string
+	operatorGitHubIDs  map[int64]struct{}
 	demoServerURL      string
 	publicBaseURL      string
 	ssrfLookup         cloud.LookupFunc
 	sessionTTL         time.Duration
 	authLimiter        *ipRateLimiter
+	testChannelLimiter *ipRateLimiter
+	webhookSender      *webhookSender
+	pruner             *usagePruner
+	evaluator          *alertEvaluator
 	now                func() time.Time
 	mux                *http.ServeMux
 }
@@ -103,6 +141,10 @@ func NewServer(store cloud.Store, opts Options) *Server {
 	demoURL := opts.DemoServerURL
 	if demoURL == "" {
 		demoURL = defaultDemoServerURL
+	}
+	healthURL := opts.GatewayHealthURL
+	if healthURL == "" {
+		healthURL = defaultGatewayHealthURL
 	}
 	ghAPI := strings.TrimRight(opts.GitHubAPIBaseURL, "/")
 	if ghAPI == "" {
@@ -131,15 +173,32 @@ func NewServer(store cloud.Store, opts Options) *Server {
 		githubAPIBaseURL:   ghAPI,
 		httpClient:         httpClient,
 		gatewayPokeURL:     opts.GatewayPokeURL,
+		gatewayHealthURL:   healthURL,
 		tenantReloadSecret: opts.TenantReloadSecret,
+		operatorKey:        opts.OperatorKey,
+		operatorGitHubIDs:  parseOperatorGitHubIDs(opts.OperatorGitHubIDs, logger),
 		demoServerURL:      demoURL,
 		publicBaseURL:      strings.TrimRight(opts.PublicBaseURL, "/"),
 		ssrfLookup:         opts.SSRFLookup,
 		sessionTTL:         sessionTTL,
 		authLimiter:        newIPRateLimiter(opts.AuthRateLimitMax, opts.AuthRateLimitWindow, nowFn),
+		testChannelLimiter: newIPRateLimiter(alertChannelTestRateLimitMax, alertChannelTestRateLimitWindow, nowFn),
+		webhookSender:      newWebhookSender(opts.SSRFLookup, nowFn, opts.WebhookTransport, webhookTimeout),
+		pruner:             newUsagePruner(store, logger, nowFn, opts.PruneInterval),
 		now:                nowFn,
 		mux:                http.NewServeMux(),
 	}
+	deliverer := newAlertDeliverer(
+		store,
+		s.webhookSender,
+		logger,
+		s.publicBaseURL,
+		opts.OperatorWebhookURL,
+		opts.OperatorWebhookFormat,
+	)
+	s.evaluator = newAlertEvaluator(store, logger, nowFn, opts.AlertInterval, func(ctx context.Context) *gatewayHealthSnapshot {
+		return s.fetchGatewayHealthWithTimeout(ctx, alertHealthTimeout)
+	}, deliverer)
 	s.registerRoutes()
 	return s
 }
@@ -172,6 +231,28 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/keys/{id}/revoke", s.requireAPISession(s.handleRevokeKey))
 
 	s.mux.HandleFunc("GET /api/v1/usage", s.requireAPISession(s.handleUsage))
+	s.mux.HandleFunc("GET /api/v1/usage/servers", s.requireAPISession(s.handleUsageServers))
+	s.mux.HandleFunc("GET /api/v1/usage/keys", s.requireAPISession(s.handleUsageKeys))
+
+	s.mux.HandleFunc("GET /api/v1/alerts", s.requireAPISession(s.handleListAlerts))
+	s.mux.HandleFunc("POST /api/v1/alerts/{id}/ack", s.requireAPISession(s.handleAckAlert))
+
+	s.mux.HandleFunc("GET /api/v1/alert-channel", s.requireAPISession(s.handleGetAlertChannel))
+	s.mux.HandleFunc("PUT /api/v1/alert-channel", s.requireAPISession(s.handlePutAlertChannel))
+	s.mux.HandleFunc("DELETE /api/v1/alert-channel", s.requireAPISession(s.handleDeleteAlertChannel))
+	s.mux.HandleFunc("POST /api/v1/alert-channel/test", s.requireAPISession(s.handleTestAlertChannel))
+
+	// Operator HTML page (Slice D17; allowlisted GitHub session only).
+	s.mux.HandleFunc("GET /operator", s.requireOperatorPage(s.handleOperatorPage))
+
+	// Operator JSON API (Slice D16; read-only, all routes behind requireOperator).
+	s.mux.HandleFunc("GET /api/v1/operator/summary", s.requireOperator(s.handleOperatorSummary))
+	s.mux.HandleFunc("GET /api/v1/operator/tenants", s.requireOperator(s.handleOperatorTenants))
+	s.mux.HandleFunc("GET /api/v1/operator/tenants/{user_id}", s.requireOperator(s.handleOperatorTenantDetail))
+	s.mux.HandleFunc("GET /api/v1/operator/health", s.requireOperator(s.handleOperatorHealth))
+	s.mux.HandleFunc("GET /api/v1/operator/alerts", s.requireOperator(s.handleOperatorAlerts))
+	s.mux.HandleFunc("GET /api/v1/operator/abuse", s.requireOperator(s.handleOperatorAbuse))
+	s.mux.HandleFunc("/api/v1/operator/", s.requireOperator(s.handleOperatorAPIFallback))
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {

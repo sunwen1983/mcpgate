@@ -1,10 +1,17 @@
 package main
 
 import (
+	"bytes"
+	"fmt"
 	"html/template"
+	"math"
 	"net/http"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/sunwen1983/mcpgate/internal/cloud"
+	"github.com/sunwen1983/mcpgate/internal/cloud/alerts"
 )
 
 const sqliteDisclosureText = "M1 Beta Notice: Data is stored in a single SQLite database on one persistent volume with no automated backups yet. Volume loss means data loss (you can re-register servers and issue new API keys). Automated backups are planned for M2."
@@ -27,7 +34,27 @@ var (
   button.primary { background: #111; color: #fff; border-color: #111; }
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; }
   .card { border: 1px solid #ddd; border-radius: 6px; padding: 1rem; }
+  .muted { color: #555; font-size: 0.85rem; }
+  .quota-bar { background: #e5e7eb; border-radius: 999px; height: 10px; overflow: hidden; margin: 0.5rem 0; }
+  .quota-bar-fill { height: 100%; border-radius: 999px; }
+  .quota-ok { background: #334155; }
+  .quota-warning { background: #d97706; }
+  .quota-exhausted { background: #dc2626; }
+  .quota-exhausted-note { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; padding: 0.5rem 0.75rem; border-radius: 4px; margin-top: 0.5rem; font-size: 0.88rem; }
+  .trend-chart { display: flex; align-items: flex-end; gap: 3px; height: 96px; padding-top: 0.5rem; border-bottom: 1px solid #ddd; }
+  .trend-bar { flex: 1; background: #e2e8f0; border-radius: 2px 2px 0 0; min-height: 2px; }
+  .trend-bar-active { background: #334155; }
+  .trend-axis { display: flex; justify-content: space-between; font-size: 0.8rem; color: #555; margin-top: 0.35rem; }
+  .health-badge { display: inline-block; padding: 0.1rem 0.45rem; border-radius: 999px; font-size: 0.8rem; font-weight: 600; }
+  .health-healthy { background: #dcfce7; color: #166534; }
+  .health-degraded { background: #fef3c7; color: #92400e; }
+  .health-down { background: #fee2e2; color: #991b1b; }
+  .health-unknown { background: #e5e7eb; color: #374151; }
   .alert { background: #fff8e1; border: 1px solid #f0c36d; padding: 0.75rem 1rem; border-radius: 6px; margin: 1rem 0; display: none; }
+  .alert-banners { display: flex; flex-direction: column; gap: 0.6rem; margin-bottom: 1.5rem; }
+  .alert-banner { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: 0.75rem 1rem; border-radius: 6px; border: 1px solid #f0c36d; background: #fff8e1; color: #78350f; }
+  .alert-banner-danger { border-color: #fecaca; background: #fef2f2; color: #991b1b; }
+  .alert-banner-text { flex: 1; font-size: 0.92rem; }
   .form-row { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.75rem; }
   input, select { padding: 0.4rem; border: 1px solid #ccc; border-radius: 4px; }
   footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid #ddd; font-size: 0.85rem; color: #555; }
@@ -43,6 +70,17 @@ var (
 
 <div id="flash" class="alert" role="status"></div>
 
+{{if .Alerts}}
+<div id="alert-banners" class="alert-banners" role="region" aria-label="Active alerts">
+  {{range .Alerts}}
+  <div class="alert-banner{{if eq .Severity "danger"}} alert-banner-danger{{end}}" data-alert-id="{{.ID}}" role="alert">
+    <div class="alert-banner-text">{{.Message}}</div>
+    <button type="button" onclick="ackAlert('{{.ID}}')">Dismiss</button>
+  </div>
+  {{end}}
+</div>
+{{end}}
+
 <section>
   <h2>Usage</h2>
   <div class="cards">
@@ -54,10 +92,71 @@ var (
     </div>
     <div class="card">
       <div><strong>This Month ({{.Usage.Month.Month}})</strong></div>
-      <div>Quota used: <strong>{{.Usage.Month.Used}} / {{.Usage.Month.Quota}}</strong> tools/call</div>
+      <div>Quota used: <strong>{{.Quota.UsedText}} / {{.Quota.QuotaText}}</strong> tools/call ({{.Quota.PercentText}})</div>
+      <div class="quota-bar" role="progressbar" aria-valuenow="{{.Usage.Month.Used}}" aria-valuemin="0" aria-valuemax="{{.Usage.Month.Quota}}" aria-label="Monthly quota used">
+        <div class="quota-bar-fill {{.Quota.BarClass}}" style="{{.Quota.BarWidthStyle}}"></div>
+      </div>
+      <div>Remaining: <strong>{{.Quota.RemainingText}}</strong> &middot; Resets {{.Quota.ResetText}}</div>
       <div>tools/list calls: {{.Usage.Month.ListCalls}} (unmetered)</div>
       <div>Errors: {{.Usage.Month.Errors}} &middot; Total ms: {{.Usage.Month.TotalMS}}</div>
+      <div class="muted">Counts update within ~10 seconds.</div>
+      {{if .Quota.Exhausted}}
+      <div class="quota-exhausted-note">Calls to all your servers return HTTP 429 (<code>-32002 quota exceeded</code>) until the reset date. This includes <code>tools/list</code>.</div>
+      {{end}}
     </div>
+  </div>
+</section>
+
+<section>
+  <h2>Per-Server Usage ({{.Usage.Month.Month}})</h2>
+  {{if .UsageServers}}
+  <table id="per-server-usage">
+    <thead>
+      <tr>
+        <th>Server</th>
+        <th>Today Calls</th>
+        <th>Month Calls</th>
+        <th>Month Errors</th>
+        <th>Error %</th>
+        <th>Avg Latency</th>
+        <th>Month tools/list (unmetered)</th>
+        <th>Quota Share</th>
+      </tr>
+    </thead>
+    <tbody>
+    {{range .UsageServers}}
+      <tr>
+        <td><code>{{.Name}}</code></td>
+        <td>{{.TodayCallsText}}</td>
+        <td>{{.MonthCallsText}}</td>
+        <td>{{.ErrorsText}}</td>
+        <td>{{.ErrorRateText}}</td>
+        <td>{{.AvgLatencyText}}</td>
+        <td>{{.ListCallsText}}</td>
+        <td>{{.QuotaShareText}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p>No servers registered yet.</p>
+  {{end}}
+  {{if gt .UnattributedCalls 0}}
+  <p class="muted">Deleted servers also accounted for {{.UnattributedCallsText}} tool calls this month (included in quota total).</p>
+  {{end}}
+</section>
+
+<section>
+  <h2>Daily Trend (Last 30 Days)</h2>
+  <div class="trend-chart" role="img" aria-label="Daily tool calls over the last 30 days">
+    {{range .Trend.Days}}
+    <div class="trend-bar{{if gt .Calls 0}} trend-bar-active{{end}}" style="{{.HeightStyle}}" title="{{.Day}}: {{.CallsText}} calls" data-day="{{.Day}}" data-calls="{{.Calls}}"></div>
+    {{end}}
+  </div>
+  <div class="trend-axis">
+    <span>{{.Trend.StartDay}}</span>
+    <span>Peak: {{.Trend.PeakText}} calls/day</span>
+    <span>{{.Trend.EndDay}}</span>
   </div>
 </section>
 
@@ -68,14 +167,21 @@ var (
     <span>Registers the built-in <code>demo-echo</code> MCP backend so you can test immediately.</span>
   </p>
   {{if .Servers}}
-  <table>
+  <table id="registered-servers">
     <thead>
-      <tr><th>Name</th><th>Gateway URL</th><th>Upstream</th><th>Auth</th><th>Timeout</th><th></th></tr>
+      <tr><th>Name</th><th>Health</th><th>Gateway URL</th><th>Upstream</th><th>Auth</th><th>Timeout</th><th></th></tr>
     </thead>
     <tbody>
     {{range .Servers}}
       <tr>
         <td><code>{{.Name}}</code></td>
+        <td>
+          <span class="health-badge health-{{.HealthView.State}}">{{.HealthView.State}}</span>
+          {{if .HealthView.ShowTimes}}
+          <div class="muted">Last success: {{.HealthView.LastSuccessText}}</div>
+          <div class="muted">Last failure: {{.HealthView.LastFailureText}}</div>
+          {{end}}
+        </td>
         <td><code>{{$.BaseURL}}{{.GatewayPath}}</code></td>
         <td><code>{{.URL}}</code></td>
         <td>{{if .AuthType}}{{.AuthType}}{{else}}none{{end}}</td>
@@ -102,19 +208,31 @@ var (
 </section>
 
 <section>
-  <h2>API Keys ({{len .Keys}} / {{.MaxKeys}})</h2>
+  <h2>API Keys ({{len .UsageKeys}} / {{.MaxKeys}})</h2>
   <p>Full key values are shown once at creation or rotation and never stored in plaintext.</p>
-  {{if .Keys}}
-  <table>
+  {{if .UsageKeys}}
+  <table id="api-keys-table">
     <thead>
-      <tr><th>Name</th><th>Prefix</th><th>Status</th><th>Last Used</th><th>Actions</th></tr>
+      <tr>
+        <th>Name</th>
+        <th>Prefix</th>
+        <th>Status</th>
+        <th>Today Calls</th>
+        <th>Month Calls</th>
+        <th>Rate Limited</th>
+        <th>Last Used</th>
+        <th>Actions</th>
+      </tr>
     </thead>
     <tbody>
-    {{range .Keys}}
+    {{range .UsageKeys}}
       <tr>
         <td>{{.Name}}</td>
         <td><code>{{.KeyPrefix}}...</code></td>
         <td>{{if .Revoked}}Revoked{{else}}Active{{end}}</td>
+        <td>{{.TodayCallsText}}</td>
+        <td>{{.MonthCallsText}}</td>
+        <td>{{.RateLimitedText}}</td>
         <td>{{if .LastUsedAt}}{{.LastUsedAt.Format "2006-01-02 15:04 UTC"}}{{else}}never{{end}}</td>
         <td>
           {{if not .Revoked}}
@@ -133,6 +251,40 @@ var (
     <input name="name" placeholder="key name (e.g. claude-desktop)">
     <button type="submit">Create API key</button>
   </form>
+</section>
+
+<section id="alerts-section">
+  <h2>Alerts (Last 30 Days)</h2>
+  {{if .AlertHistory}}
+  <table id="alerts-table">
+    <thead>
+      <tr>
+        <th>Rule</th>
+        <th>Subject</th>
+        <th>State</th>
+        <th>Fired</th>
+        <th>Resolved</th>
+        <th>Acknowledged</th>
+        <th>Delivered</th>
+      </tr>
+    </thead>
+    <tbody>
+    {{range .AlertHistory}}
+      <tr data-alert-id="{{.ID}}">
+        <td><code>{{.Rule}}</code></td>
+        <td>{{.SubjectLabel}}</td>
+        <td>{{.State}}</td>
+        <td>{{.FiredText}}</td>
+        <td>{{.ResolvedText}}</td>
+        <td>{{.AckedText}}</td>
+        <td>{{.DeliveredText}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p>No alerts in the last 30 days.</p>
+  {{end}}
 </section>
 
 <footer>
@@ -197,6 +349,10 @@ async function revokeKey(id) {
   var data = await apiCall('POST', '/api/v1/keys/' + encodeURIComponent(id) + '/revoke');
   if (data) location.reload();
 }
+async function ackAlert(id) {
+  var data = await apiCall('POST', '/api/v1/alerts/' + encodeURIComponent(id) + '/ack', {});
+  if (data) location.reload();
+}
 </script>
 </body>
 </html>
@@ -257,6 +413,313 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type quotaCardView struct {
+	UsedText      string
+	QuotaText     string
+	RemainingText string
+	PercentText   string
+	BarWidthStyle template.CSS
+	BarClass      string
+	ResetText     string
+	Exhausted     bool
+}
+
+type serverUsageRowView struct {
+	Name           string
+	TodayCallsText string
+	MonthCallsText string
+	ErrorsText     string
+	ErrorRateText  string
+	AvgLatencyText string
+	ListCallsText  string
+	QuotaShareText string
+}
+
+type keyUsageRowView struct {
+	ID              string
+	Name            string
+	KeyPrefix       string
+	Revoked         bool
+	TodayCallsText  string
+	MonthCallsText  string
+	RateLimitedText string
+	LastUsedAt      *time.Time
+}
+
+type serverHealthView struct {
+	State           string
+	ShowTimes       bool
+	LastSuccessText string
+	LastFailureText string
+}
+
+type serverRowView struct {
+	serverDTO
+	HealthView serverHealthView
+}
+
+type trendDayView struct {
+	Day         string
+	Calls       int
+	CallsText   string
+	HeightStyle template.CSS
+}
+
+type dailyTrendView struct {
+	Days     []trendDayView
+	StartDay string
+	EndDay   string
+	PeakText string
+}
+
+type alertBannerView struct {
+	ID       string
+	Rule     string
+	Severity string
+	Message  string
+}
+
+type alertRowView struct {
+	ID            string
+	Rule          string
+	SubjectLabel  string
+	State         string
+	FiredText     string
+	ResolvedText  string
+	AckedText     string
+	DeliveredText string
+}
+
+func formatInt(n int64) string {
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	s := strconv.FormatInt(n, 10)
+	if len(s) <= 3 {
+		if neg {
+			return "-" + s
+		}
+		return s
+	}
+	var b strings.Builder
+	if neg {
+		b.WriteByte('-')
+	}
+	rem := len(s) % 3
+	if rem > 0 {
+		b.WriteString(s[:rem])
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(s[i : i+3])
+	}
+	return b.String()
+}
+
+func buildQuotaCardView(m usageMonthDTO) quotaCardView {
+	clamped := m.PercentUsed
+	if clamped < 0 {
+		clamped = 0
+	}
+	if clamped > 100 {
+		clamped = 100
+	}
+	barClass := "quota-ok"
+	exhausted := false
+	switch m.Status {
+	case "exhausted":
+		barClass = "quota-exhausted"
+		exhausted = true
+	case "warning":
+		barClass = "quota-warning"
+	}
+	resetText := m.ResetAt
+	if t, err := time.Parse(time.RFC3339, m.ResetAt); err == nil {
+		resetText = t.UTC().Format("2006-01-02 15:04 UTC")
+	}
+	return quotaCardView{
+		UsedText:      formatInt(m.Used),
+		QuotaText:     formatInt(m.Quota),
+		RemainingText: formatInt(m.Remaining),
+		PercentText:   fmt.Sprintf("%.1f%%", m.PercentUsed),
+		BarWidthStyle: template.CSS(fmt.Sprintf("width: %.1f%%;", clamped)),
+		BarClass:      barClass,
+		ResetText:     resetText,
+		Exhausted:     exhausted,
+	}
+}
+
+func buildServerUsageRows(servers []usageServerDTO) []serverUsageRowView {
+	rows := make([]serverUsageRowView, 0, len(servers))
+	for _, srv := range servers {
+		errorRateText := "—"
+		if srv.Calls > 0 {
+			errorRateText = fmt.Sprintf("%.1f%%", float64(srv.Errors)*100/float64(srv.Calls))
+		}
+		avgLatencyText := "—"
+		if totalCalls := srv.Calls + srv.ListCalls; totalCalls > 0 {
+			avgMS := int64(math.Round(float64(srv.TotalMS) / float64(totalCalls)))
+			avgLatencyText = formatInt(avgMS) + " ms"
+		}
+		rows = append(rows, serverUsageRowView{
+			Name:           srv.Name,
+			TodayCallsText: formatInt(int64(srv.TodayCalls)),
+			MonthCallsText: formatInt(int64(srv.Calls)),
+			ErrorsText:     formatInt(int64(srv.Errors)),
+			ErrorRateText:  errorRateText,
+			AvgLatencyText: avgLatencyText,
+			ListCallsText:  formatInt(int64(srv.ListCalls)),
+			QuotaShareText: fmt.Sprintf("%.1f%%", srv.QuotaSharePercent),
+		})
+	}
+	return rows
+}
+
+func formatHealthTimestamp(ts *string) string {
+	if ts == nil || *ts == "" {
+		return "never"
+	}
+	if t, err := time.Parse(time.RFC3339, *ts); err == nil {
+		return t.UTC().Format("2006-01-02 15:04 UTC")
+	}
+	return *ts
+}
+
+func buildServerHealthView(h serverHealthDTO) serverHealthView {
+	state := h.State
+	if state == "" {
+		state = healthStateUnknown
+	}
+	return serverHealthView{
+		State:           state,
+		ShowTimes:       state != healthStateUnknown,
+		LastSuccessText: formatHealthTimestamp(h.LastSuccessAt),
+		LastFailureText: formatHealthTimestamp(h.LastFailureAt),
+	}
+}
+
+func buildKeyUsageRows(keys []usageKeyDTO) []keyUsageRowView {
+	rows := make([]keyUsageRowView, 0, len(keys))
+	for _, k := range keys {
+		rows = append(rows, keyUsageRowView{
+			ID:              k.KeyID,
+			Name:            k.Name,
+			KeyPrefix:       k.KeyPrefix,
+			Revoked:         k.Revoked,
+			TodayCallsText:  formatInt(int64(k.TodayCalls)),
+			MonthCallsText:  formatInt(int64(k.Calls)),
+			RateLimitedText: formatInt(int64(k.RateLimited)),
+			LastUsedAt:      k.LastUsedAt,
+		})
+	}
+	return rows
+}
+
+func buildDailyTrendView(days []usageDayDTO) dailyTrendView {
+	maxCalls := 0
+	for _, d := range days {
+		if d.Calls > maxCalls {
+			maxCalls = d.Calls
+		}
+	}
+	out := make([]trendDayView, 0, len(days))
+	for _, d := range days {
+		var pct float64
+		if maxCalls > 0 && d.Calls > 0 {
+			pct = math.Round(float64(d.Calls)*1000/float64(maxCalls)) / 10
+		}
+		out = append(out, trendDayView{
+			Day:         d.Day,
+			Calls:       d.Calls,
+			CallsText:   formatInt(int64(d.Calls)),
+			HeightStyle: template.CSS(fmt.Sprintf("height: %.1f%%;", pct)),
+		})
+	}
+	v := dailyTrendView{
+		Days:     out,
+		PeakText: formatInt(int64(maxCalls)),
+	}
+	if len(days) > 0 {
+		v.StartDay = days[0].Day
+		v.EndDay = days[len(days)-1].Day
+	}
+	return v
+}
+
+func formatAlertTimestamp(t *time.Time) string {
+	if t == nil {
+		return "—"
+	}
+	return t.UTC().Format("2006-01-02 15:04 UTC")
+}
+
+func formatAlertBannerMessage(a alertDTO, resetText string) (severity, message string) {
+	switch alerts.RuleID(a.Rule) {
+	case alerts.RuleQuota80:
+		used := int64(math.Round(a.Value))
+		pct := float64(used) * 100 / float64(cloud.FreeTierMonthlyQuota)
+		return "warning", fmt.Sprintf("You have used %s / %s tool calls (%.0f%%) this month. Quota resets %s.",
+			formatInt(used), formatInt(cloud.FreeTierMonthlyQuota), pct, resetText)
+	case alerts.RuleQuota100:
+		used := int64(math.Round(a.Value))
+		return "danger", fmt.Sprintf("You have reached your monthly quota (%s / %s tool calls). Calls return HTTP 429 until %s.",
+			formatInt(used), formatInt(cloud.FreeTierMonthlyQuota), resetText)
+	case alerts.RuleBackendDown:
+		return "danger", fmt.Sprintf("Server %s is unavailable: its circuit breaker is open.", a.SubjectLabel)
+	case alerts.RuleBackendDegraded:
+		return "warning", fmt.Sprintf("Server %s is degraded.", a.SubjectLabel)
+	case alerts.RuleServer5xxRate:
+		pct := a.Value * 100
+		if a.Value > 1 {
+			pct = a.Value
+		}
+		return "warning", fmt.Sprintf("Server %s has an elevated 5xx error rate (%.0f%%).", a.SubjectLabel, pct)
+	case alerts.RuleKeyRateLimited:
+		return "warning", fmt.Sprintf("API key %s hit %s rate-limited requests today.",
+			a.SubjectLabel, formatInt(int64(math.Round(a.Value))))
+	case alerts.RuleChannelFailing:
+		return "warning", fmt.Sprintf("Alert webhook channel %s was auto-disabled after %s consecutive delivery failures.",
+			a.SubjectLabel, formatInt(int64(math.Round(a.Value))))
+	default:
+		return "warning", fmt.Sprintf("Alert %s on %s is firing.", a.Rule, a.SubjectLabel)
+	}
+}
+
+func buildAlertViews(list []alertDTO, resetText string) ([]alertBannerView, []alertRowView) {
+	var banners []alertBannerView
+	rows := make([]alertRowView, 0, len(list))
+	for _, a := range list {
+		delivered := "no"
+		if a.Notified {
+			delivered = "yes"
+		}
+		fired := a.FirstFiredAt
+		rows = append(rows, alertRowView{
+			ID:            a.ID,
+			Rule:          a.Rule,
+			SubjectLabel:  a.SubjectLabel,
+			State:         a.State,
+			FiredText:     formatAlertTimestamp(&fired),
+			ResolvedText:  formatAlertTimestamp(a.ResolvedAt),
+			AckedText:     formatAlertTimestamp(a.AckedAt),
+			DeliveredText: delivered,
+		})
+		if a.State == string(alerts.StateFiring) && a.AckedAt == nil {
+			sev, msg := formatAlertBannerMessage(a, resetText)
+			banners = append(banners, alertBannerView{
+				ID:       a.ID,
+				Rule:     a.Rule,
+				Severity: sev,
+				Message:  msg,
+			})
+		}
+	}
+	return banners, rows
+}
+
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	user, _, ok := s.authenticateSession(r)
 	if !ok {
@@ -282,25 +745,65 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to load dashboard", http.StatusInternalServerError)
 		return
 	}
+	nowUTC := s.now().UTC()
+	monthStart := time.Date(nowUTC.Year(), nowUTC.Month(), 1, 0, 0, 0, 0, time.UTC)
+	usageServers, err := s.computeUsageServers(ctx, user.ID, monthStart, servers)
+	if err != nil {
+		s.logger.Error("dashboard load per-server usage failed", "user_id", user.ID, "error", err)
+		http.Error(w, "failed to load dashboard", http.StatusInternalServerError)
+		return
+	}
+	usageKeys, err := s.computeUsageKeys(ctx, user.ID, monthStart, keys)
+	if err != nil {
+		s.logger.Error("dashboard load per-key usage failed", "user_id", user.ID, "error", err)
+		http.Error(w, "failed to load dashboard", http.StatusInternalServerError)
+		return
+	}
 
-	serverDTOs := make([]serverDTO, 0, len(servers))
+	healthByServer := s.serverHealthForUser(ctx, user.ID, servers)
+	serverRows := make([]serverRowView, 0, len(servers))
 	for _, srv := range servers {
-		serverDTOs = append(serverDTOs, toServerDTO(user.ID, srv))
-	}
-	keyDTOs := make([]apiKeyDTO, 0, len(keys))
-	for _, k := range keys {
-		keyDTOs = append(keyDTOs, toAPIKeyDTO(k))
+		dto := toServerDTO(user.ID, srv)
+		h := healthByServer[srv.ID]
+		dto.Health = &h
+		serverRows = append(serverRows, serverRowView{
+			serverDTO:  dto,
+			HealthView: buildServerHealthView(h),
+		})
 	}
 
+	tenantAlerts, err := s.computeTenantAlerts(ctx, user.ID, "all", servers, keys)
+	if err != nil {
+		s.logger.Error("dashboard load alerts failed", "user_id", user.ID, "error", err)
+		http.Error(w, "failed to load dashboard", http.StatusInternalServerError)
+		return
+	}
+	quotaView := buildQuotaCardView(usage.Month)
+	bannerAlerts, alertHistory := buildAlertViews(tenantAlerts, quotaView.ResetText)
+
+	var buf bytes.Buffer
+	if err := dashboardTmpl.Execute(&buf, map[string]any{
+		"User":                  user,
+		"Servers":               serverRows,
+		"Health":                healthByServer,
+		"Alerts":                bannerAlerts,
+		"AlertHistory":          alertHistory,
+		"Usage":                 usage,
+		"Quota":                 quotaView,
+		"UsageServers":          buildServerUsageRows(usageServers.Servers),
+		"UsageKeys":             buildKeyUsageRows(usageKeys.Keys),
+		"UnattributedCalls":     usageServers.Unattributed.Calls,
+		"UnattributedCallsText": formatInt(int64(usageServers.Unattributed.Calls)),
+		"Trend":                 buildDailyTrendView(usage.Days),
+		"BaseURL":               s.publicBaseURL,
+		"MaxServers":            cloud.MaxServersPerUser,
+		"MaxKeys":               cloud.MaxKeysPerUser,
+		"Disclosure":            sqliteDisclosureText,
+	}); err != nil {
+		s.logger.Error("dashboard template render failed", "user_id", user.ID, "error", err)
+		http.Error(w, "failed to render dashboard", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = dashboardTmpl.Execute(w, map[string]any{
-		"User":       user,
-		"Servers":    serverDTOs,
-		"Keys":       keyDTOs,
-		"Usage":      usage,
-		"BaseURL":    s.publicBaseURL,
-		"MaxServers": cloud.MaxServersPerUser,
-		"MaxKeys":    cloud.MaxKeysPerUser,
-		"Disclosure": sqliteDisclosureText,
-	})
+	_, _ = buf.WriteTo(w)
 }

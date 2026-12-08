@@ -1,0 +1,441 @@
+package main
+
+import (
+	"context"
+	"net/http"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sunwen1983/mcpgate/internal/cloud"
+)
+
+func TestDashboardQuotaWarning82Percent(t *testing.T) {
+	f := newTestFixture(t, true)
+	f.now = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	u, cookie := f.createSessionCookie(t, 8101, "warn-user")
+
+	ctx := context.Background()
+	srv, err := f.store.CreateServer(ctx, u.ID, &cloud.Server{
+		Name: "github",
+		URL:  "https://public.example.com/gh",
+	})
+	if err != nil {
+		t.Fatalf("CreateServer: %v", err)
+	}
+	if err := f.store.RecordUsage(ctx, u.ID, srv.ID, f.now, 8214, 150, 12, 418200); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+
+	rr := doReq(f.srv, http.MethodGet, "/dashboard", "", cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard status = %d, want 200", rr.Code)
+	}
+	html := rr.Body.String()
+
+	for _, want := range []string{
+		"8,214 / 10,000",
+		"1,786",
+		"82.1%",
+		"Resets 2027-01-01 00:00 UTC",
+		"Counts update within ~10 seconds.",
+		`class="quota-bar-fill quota-warning"`,
+		`width: 82.1%`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("dashboard HTML missing %q", want)
+		}
+	}
+	if strings.Contains(html, "ZgotmplZ") {
+		t.Error("dashboard HTML contains html/template escaping sentinel ZgotmplZ")
+	}
+	if strings.Contains(html, "-32002 quota exceeded") {
+		t.Error("warning (82.1%) dashboard should not show exhausted 429 message")
+	}
+}
+
+func TestDashboardQuotaNeutralBelow80Percent(t *testing.T) {
+	f := newTestFixture(t, true)
+	f.now = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	u, cookie := f.createSessionCookie(t, 8102, "ok-user")
+
+	ctx := context.Background()
+	srv, err := f.store.CreateServer(ctx, u.ID, &cloud.Server{
+		Name: "alpha",
+		URL:  "https://public.example.com/a",
+	})
+	if err != nil {
+		t.Fatalf("CreateServer: %v", err)
+	}
+	if err := f.store.RecordUsage(ctx, u.ID, srv.ID, f.now, 1200, 10, 0, 24000); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+
+	rr := doReq(f.srv, http.MethodGet, "/dashboard", "", cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard status = %d, want 200", rr.Code)
+	}
+	html := rr.Body.String()
+
+	for _, want := range []string{
+		"1,200 / 10,000",
+		"8,800",
+		"12.0%",
+		"Resets 2027-01-01 00:00 UTC",
+		`class="quota-bar-fill quota-ok"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("dashboard HTML missing %q", want)
+		}
+	}
+	if strings.Contains(html, `class="quota-bar-fill quota-warning"`) || strings.Contains(html, `class="quota-bar-fill quota-exhausted"`) {
+		t.Error("neutral quota bar should not have warning or exhausted class")
+	}
+	if strings.Contains(html, "-32002 quota exceeded") {
+		t.Error("neutral dashboard should not show exhausted 429 message")
+	}
+}
+
+func TestDashboardQuotaExhaustedAt100Percent(t *testing.T) {
+	cases := []struct {
+		name        string
+		used        int
+		wantUsed    string
+		wantPercent string
+	}{
+		{name: "exact_100", used: 10000, wantUsed: "10,000 / 10,000", wantPercent: "100.0%"},
+		{name: "over_100_flush_window", used: 10050, wantUsed: "10,050 / 10,000", wantPercent: "100.5%"},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTestFixture(t, true)
+			f.now = time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+			u, cookie := f.createSessionCookie(t, int64(8200+i), "exh-"+tc.name)
+
+			ctx := context.Background()
+			srv, err := f.store.CreateServer(ctx, u.ID, &cloud.Server{
+				Name: "busy",
+				URL:  "https://public.example.com/busy",
+			})
+			if err != nil {
+				t.Fatalf("CreateServer: %v", err)
+			}
+			if err := f.store.RecordUsage(ctx, u.ID, srv.ID, f.now, tc.used, 25, 0, 50000); err != nil {
+				t.Fatalf("RecordUsage: %v", err)
+			}
+
+			rr := doReq(f.srv, http.MethodGet, "/dashboard", "", cookie)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("GET /dashboard status = %d, want 200", rr.Code)
+			}
+			html := rr.Body.String()
+
+			for _, want := range []string{
+				tc.wantUsed,
+				tc.wantPercent,
+				"Resets 2027-01-01 00:00 UTC",
+				`class="quota-bar-fill quota-exhausted"`,
+				`width: 100.0%`,
+				"HTTP 429",
+				"-32002 quota exceeded",
+				"tools/list",
+			} {
+				if !strings.Contains(html, want) {
+					t.Errorf("exhausted dashboard HTML missing %q", want)
+				}
+			}
+			if strings.Contains(html, "ZgotmplZ") {
+				t.Error("dashboard HTML contains html/template escaping sentinel ZgotmplZ")
+			}
+		})
+	}
+}
+
+func TestDashboardPerServerTableAndDailyTrend(t *testing.T) {
+	f := newTestFixture(t, true)
+	f.now = time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC)
+	u, cookie := f.createSessionCookie(t, 8301, "table-user")
+
+	ctx := context.Background()
+	srvGH, err := f.store.CreateServer(ctx, u.ID, &cloud.Server{
+		Name: "github",
+		URL:  "https://public.example.com/gh",
+	})
+	if err != nil {
+		t.Fatalf("CreateServer github: %v", err)
+	}
+	srvSlack, err := f.store.CreateServer(ctx, u.ID, &cloud.Server{
+		Name: "slack",
+		URL:  "https://public.example.com/slack",
+	})
+	if err != nil {
+		t.Fatalf("CreateServer slack: %v", err)
+	}
+
+	// github: Dec 3 (800 calls, 30 list, 2 err, 80000 ms) + Dec 15 today (200 calls, 20 list, 3 err, 25000 ms)
+	// Month totals: calls=1,000, list=50, errors=5 (0.5%), avg latency=105000/(1000+50)=100 ms, quota share=10.0%.
+	if err := f.store.RecordUsage(ctx, u.ID, srvGH.ID, time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC), 800, 30, 2, 80000); err != nil {
+		t.Fatalf("RecordUsage github dec3: %v", err)
+	}
+	if err := f.store.RecordUsage(ctx, u.ID, srvGH.ID, f.now, 200, 20, 3, 25000); err != nil {
+		t.Fatalf("RecordUsage github today: %v", err)
+	}
+	// slack: Dec 10 (50 calls, 0 list, 0 err, 2500 ms). Today=0, month=50, avg=50 ms, share=0.5%.
+	if err := f.store.RecordUsage(ctx, u.ID, srvSlack.ID, time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC), 50, 0, 0, 2500); err != nil {
+		t.Fatalf("RecordUsage slack dec10: %v", err)
+	}
+
+	rr := doReq(f.srv, http.MethodGet, "/dashboard", "", cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard status = %d, want 200", rr.Code)
+	}
+	html := rr.Body.String()
+
+	// Locate per-server usage table section and verify rows + columns.
+	tableStart := strings.Index(html, `id="per-server-usage"`)
+	if tableStart == -1 {
+		t.Fatalf("missing per-server usage table (id=\"per-server-usage\")")
+	}
+	tableEnd := strings.Index(html[tableStart:], "</table>")
+	if tableEnd == -1 {
+		t.Fatalf("unterminated per-server usage table")
+	}
+	tableHTML := html[tableStart : tableStart+tableEnd]
+
+	tbodyStart := strings.Index(tableHTML, "<tbody>")
+	tbodyEnd := strings.Index(tableHTML, "</tbody>")
+	if tbodyStart == -1 || tbodyEnd == -1 {
+		t.Fatalf("per-server usage table missing tbody")
+	}
+	tbody := tableHTML[tbodyStart:tbodyEnd]
+	if gotRows := strings.Count(tbody, "<tr>"); gotRows != 2 {
+		t.Fatalf("per-server usage tbody row count = %d, want 2\n%s", gotRows, tbody)
+	}
+
+	for _, want := range []string{
+		"github",
+		"1,000",
+		"200",
+		"0.5%",
+		"100 ms",
+		"50",
+		"10.0%",
+		"slack",
+		"50 ms",
+	} {
+		if !strings.Contains(tbody, want) {
+			t.Errorf("per-server usage table missing %q\n%s", want, tbody)
+		}
+	}
+
+	// Verify daily trend has 30 bars with proportional heights (peak = 800 on 2026-12-03 -> 100.0%,
+	// today = 200 on 2026-12-15 -> 25.0%, 2026-12-10 = 50 -> 6.2% or 6.3%).
+	if gotBars := strings.Count(html, `class="trend-bar`); gotBars != 30 {
+		t.Fatalf("daily trend bar count = %d, want 30", gotBars)
+	}
+	for _, want := range []string{
+		`data-day="2026-12-03" data-calls="800"`,
+		`data-day="2026-12-15" data-calls="200"`,
+		`height: 100.0%`,
+		`height: 25.0%`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("daily trend missing %q", want)
+		}
+	}
+	if strings.Contains(html, "ZgotmplZ") {
+		t.Error("dashboard HTML contains html/template escaping sentinel ZgotmplZ")
+	}
+}
+
+func TestDashboardZeroServersRendersWithoutError(t *testing.T) {
+	f := newTestFixture(t, true)
+	f.now = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	_, cookie := f.createSessionCookie(t, 8401, "zero-servers-user")
+
+	rr := doReq(f.srv, http.MethodGet, "/dashboard", "", cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard with zero servers status = %d, want 200", rr.Code)
+	}
+	html := rr.Body.String()
+	for _, want := range []string{
+		"zero-servers-user",
+		"0 / 10,000",
+		"0.0%",
+		"Resets 2027-01-01 00:00 UTC",
+		"Counts update within ~10 seconds.",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("zero-server dashboard HTML missing %q", want)
+		}
+	}
+	if gotBars := strings.Count(html, `class="trend-bar`); gotBars != 30 {
+		t.Fatalf("daily trend bar count with zero servers = %d, want 30", gotBars)
+	}
+	if strings.Contains(html, "ZgotmplZ") {
+		t.Error("dashboard HTML contains html/template escaping sentinel ZgotmplZ")
+	}
+}
+
+func TestDashboardTemplateEscapesServerName(t *testing.T) {
+	f := newTestFixture(t, true)
+	f.now = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	u, cookie := f.createSessionCookie(t, 8501, "xss-user")
+
+	ctx := context.Background()
+	maliciousName := `<script>alert("xss")</script>`
+	srv, err := f.store.CreateServer(ctx, u.ID, &cloud.Server{
+		Name: maliciousName,
+		URL:  "https://public.example.com/xss",
+	})
+	if err != nil {
+		t.Fatalf("CreateServer: %v", err)
+	}
+	if err := f.store.RecordUsage(ctx, u.ID, srv.ID, f.now, 7, 1, 0, 140); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+
+	rr := doReq(f.srv, http.MethodGet, "/dashboard", "", cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard status = %d, want 200", rr.Code)
+	}
+	html := rr.Body.String()
+
+	if strings.Contains(html, maliciousName) {
+		t.Fatal("unescaped <script> tag found in dashboard HTML")
+	}
+	escaped := `&lt;script&gt;alert(&#34;xss&#34;)&lt;/script&gt;`
+	if !strings.Contains(html, escaped) {
+		t.Fatalf("expected escaped server name %q in dashboard HTML", escaped)
+	}
+	// Also assert escaping specifically inside the new per-server usage table.
+	tableStart := strings.Index(html, `id="per-server-usage"`)
+	if tableStart == -1 {
+		t.Fatal("missing per-server usage table")
+	}
+	tableEnd := strings.Index(html[tableStart:], "</table>")
+	if tableEnd == -1 {
+		t.Fatal("unterminated per-server usage table")
+	}
+	tableHTML := html[tableStart : tableStart+tableEnd]
+	if !strings.Contains(tableHTML, escaped) {
+		t.Fatalf("expected escaped server name %q inside per-server usage table", escaped)
+	}
+	if strings.Contains(tableHTML, maliciousName) {
+		t.Fatal("unescaped <script> tag found inside per-server usage table")
+	}
+}
+
+func TestDashboardAPIKeysTableUsageColumnsAndNoWrongTenant(t *testing.T) {
+	f := newTestFixture(t, true)
+	f.now = time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC)
+	u, cookie := f.createSessionCookie(t, 8601, "keys-dash-user")
+
+	ctx := context.Background()
+	activePlain, activeKey, err := f.store.CreateAPIKey(ctx, u.ID, "claude-desktop")
+	if err != nil {
+		t.Fatalf("CreateAPIKey active: %v", err)
+	}
+	revokedPlain, revokedKey, err := f.store.CreateAPIKey(ctx, u.ID, "old-key")
+	if err != nil {
+		t.Fatalf("CreateAPIKey revoked: %v", err)
+	}
+	if err := f.store.TouchKey(ctx, activeKey.ID, time.Date(2026, 12, 15, 13, 45, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("TouchKey active: %v", err)
+	}
+
+	// Active key: Dec 2 (1,200 calls, 4 rate-limited) + Dec 15 today (57 calls, 3 rate-limited).
+	// Totals: today=57, month=1,257, rate_limited=7. Seed distinctive wrong_tenant=87654 that must NEVER appear.
+	if err := f.store.RecordKeyUsage(ctx, activeKey.ID, u.ID, time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC), cloud.KeyUsageDelta{
+		Calls: 1200, ListCalls: 25, Errors: 2, RateLimited: 4, WrongTenant: 87654,
+	}); err != nil {
+		t.Fatalf("RecordKeyUsage active dec2: %v", err)
+	}
+	if err := f.store.RecordKeyUsage(ctx, activeKey.ID, u.ID, f.now, cloud.KeyUsageDelta{
+		Calls: 57, ListCalls: 5, Errors: 0, RateLimited: 3, WrongTenant: 12345,
+	}); err != nil {
+		t.Fatalf("RecordKeyUsage active today: %v", err)
+	}
+	// Revoked key: Dec 4 (310 calls, 19 rate-limited).
+	if err := f.store.RecordKeyUsage(ctx, revokedKey.ID, u.ID, time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC), cloud.KeyUsageDelta{
+		Calls: 310, ListCalls: 4, Errors: 1, RateLimited: 19, WrongTenant: 98765,
+	}); err != nil {
+		t.Fatalf("RecordKeyUsage revoked dec4: %v", err)
+	}
+	if err := f.store.RevokeAPIKey(ctx, u.ID, revokedKey.ID); err != nil {
+		t.Fatalf("RevokeAPIKey: %v", err)
+	}
+
+	rr := doReq(f.srv, http.MethodGet, "/dashboard", "", cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard status = %d, want 200", rr.Code)
+	}
+	html := rr.Body.String()
+
+	// Acceptance 5: wrong_tenant appears nowhere in dashboard HTML (nor its seeded counts).
+	lowerHTML := strings.ToLower(html)
+	for _, forbidden := range []string{"wrong_tenant", "wrong-tenant", "wrong tenant", "87654", "87,654", "98765", "98,765"} {
+		if strings.Contains(lowerHTML, forbidden) {
+			t.Fatalf("dashboard HTML must never contain %q", forbidden)
+		}
+	}
+
+	// Never leak key_hash, plaintext keys, or any mgk_ string longer than 8-char prefix.
+	longMgkRe := regexp.MustCompile(`mgk_[A-Za-z0-9]{5,}`)
+	if match := longMgkRe.FindString(html); match != "" {
+		t.Fatalf("dashboard HTML leaked mgk_ token longer than 8 chars: %q", match)
+	}
+	for _, secret := range []string{activePlain, revokedPlain, activeKey.KeyHash, revokedKey.KeyHash} {
+		if strings.Contains(html, secret) {
+			t.Fatalf("dashboard HTML leaked secret %q", secret)
+		}
+	}
+
+	// Acceptance 4: API keys table renders today calls, month calls, rate-limited count, and last used per key.
+	tableStart := strings.Index(html, `id="api-keys-table"`)
+	if tableStart == -1 {
+		t.Fatalf("missing API keys table (id=\"api-keys-table\")")
+	}
+	tableEnd := strings.Index(html[tableStart:], "</table>")
+	if tableEnd == -1 {
+		t.Fatalf("unterminated API keys table")
+	}
+	tableHTML := html[tableStart : tableStart+tableEnd]
+
+	for _, header := range []string{"Today Calls", "Month Calls", "Rate Limited", "Last Used"} {
+		if !strings.Contains(tableHTML, header) {
+			t.Errorf("API keys table missing column header %q\n%s", header, tableHTML)
+		}
+	}
+
+	tbodyStart := strings.Index(tableHTML, "<tbody>")
+	tbodyEnd := strings.Index(tableHTML, "</tbody>")
+	if tbodyStart == -1 || tbodyEnd == -1 {
+		t.Fatalf("API keys table missing tbody")
+	}
+	tbody := tableHTML[tbodyStart:tbodyEnd]
+	if gotRows := strings.Count(tbody, "<tr>"); gotRows != 2 {
+		t.Fatalf("API keys tbody row count = %d, want 2\n%s", gotRows, tbody)
+	}
+	for _, want := range []string{
+		"claude-desktop",
+		activeKey.KeyPrefix,
+		"Active",
+		"57",
+		"1,257",
+		"7",
+		"2026-12-15 13:45 UTC",
+		"old-key",
+		revokedKey.KeyPrefix,
+		"Revoked",
+		"310",
+		"19",
+		"never",
+	} {
+		if !strings.Contains(tbody, want) {
+			t.Errorf("API keys table missing %q\n%s", want, tbody)
+		}
+	}
+}

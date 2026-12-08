@@ -1,15 +1,20 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
+	"math"
+	"mime"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/sunwen1983/mcpgate/internal/cloud"
+	"github.com/sunwen1983/mcpgate/internal/cloud/alerts"
 )
 
 var validServerNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
@@ -26,6 +31,7 @@ type serverDTO struct {
 	TimeoutMS    int               `json:"timeout_ms"`
 	ToolFilter   []string          `json:"tool_filter,omitempty"`
 	GatewayPath  string            `json:"gateway_path"`
+	Health       *serverHealthDTO  `json:"health,omitempty"`
 	CreatedAt    time.Time         `json:"created_at"`
 	UpdatedAt    time.Time         `json:"updated_at"`
 }
@@ -88,9 +94,13 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request, user 
 		writeJSONError(w, http.StatusInternalServerError, "failed to list servers")
 		return
 	}
+	healthByServer := s.serverHealthForUser(r.Context(), user.ID, servers)
 	out := make([]serverDTO, 0, len(servers))
 	for _, srv := range servers {
-		out = append(out, toServerDTO(user.ID, srv))
+		dto := toServerDTO(user.ID, srv)
+		h := healthByServer[srv.ID]
+		dto.Health = &h
+		out = append(out, dto)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"servers": out})
 }
@@ -463,13 +473,17 @@ type usageDayDTO struct {
 }
 
 type usageMonthDTO struct {
-	Month     string `json:"month"`
-	Calls     int    `json:"calls"`
-	ListCalls int    `json:"list_calls"`
-	Errors    int    `json:"errors"`
-	TotalMS   int64  `json:"total_ms"`
-	Quota     int64  `json:"quota"`
-	Used      int64  `json:"used"`
+	Month       string  `json:"month"`
+	Calls       int     `json:"calls"`
+	ListCalls   int     `json:"list_calls"`
+	Errors      int     `json:"errors"`
+	TotalMS     int64   `json:"total_ms"`
+	Quota       int64   `json:"quota"`
+	Used        int64   `json:"used"`
+	Remaining   int64   `json:"remaining"`
+	PercentUsed float64 `json:"percent_used"`
+	Status      string  `json:"status"`
+	ResetAt     string  `json:"reset_at"`
 }
 
 type usageResponseDTO struct {
@@ -481,6 +495,7 @@ type usageResponseDTO struct {
 	Today     usageDayDTO   `json:"today"`
 	Month     usageMonthDTO `json:"month"`
 	Days      []usageDayDTO `json:"days"`
+	AsOf      string        `json:"as_of"`
 }
 
 func (s *Server) computeUsage(r *http.Request, userID, serverID string, days int) (*usageResponseDTO, int, string) {
@@ -489,7 +504,7 @@ func (s *Server) computeUsage(r *http.Request, userID, serverID string, days int
 	if err != nil {
 		return nil, http.StatusInternalServerError, "failed to load servers"
 	}
-	var targetServerIDs []string
+	targetSet := make(map[string]struct{}, len(servers))
 	if serverID != "" {
 		found := false
 		for _, srv := range servers {
@@ -501,47 +516,59 @@ func (s *Server) computeUsage(r *http.Request, userID, serverID string, days int
 		if !found {
 			return nil, http.StatusNotFound, "server not found"
 		}
-		targetServerIDs = []string{serverID}
+		targetSet[serverID] = struct{}{}
 	} else {
 		for _, srv := range servers {
-			targetServerIDs = append(targetServerIDs, srv.ID)
+			targetSet[srv.ID] = struct{}{}
 		}
 	}
 
 	nowUTC := s.now().UTC()
 	today := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
-
-	sumDay := func(day time.Time) (usageDayDTO, error) {
-		dto := usageDayDTO{Day: day.Format("2006-01-02")}
-		for _, sid := range targetServerIDs {
-			c, l, e, ms, err := s.store.UsageDay(ctx, userID, sid, day)
-			if err != nil {
-				return dto, err
-			}
-			dto.Calls += c
-			dto.ListCalls += l
-			dto.Errors += e
-			dto.TotalMS += ms
-		}
-		return dto, nil
+	windowStart := today.AddDate(0, 0, -(days - 1))
+	monthStart := time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, time.UTC)
+	rangeFrom := windowStart
+	if monthStart.Before(rangeFrom) {
+		rangeFrom = monthStart
 	}
 
-	todayDTO, err := sumDay(today)
-	if err != nil {
-		return nil, http.StatusInternalServerError, "failed to read today usage"
+	byDay := make(map[string]usageDayDTO)
+	if len(targetSet) > 0 {
+		rows, err := s.store.UsageRange(ctx, userID, serverID, rangeFrom, today)
+		if err != nil {
+			return nil, http.StatusInternalServerError, "failed to read usage"
+		}
+		for _, row := range rows {
+			if _, ok := targetSet[row.ServerID]; !ok {
+				continue
+			}
+			dto := byDay[row.Day]
+			dto.Day = row.Day
+			dto.Calls += row.Calls
+			dto.ListCalls += row.ListCalls
+			dto.Errors += row.Errors
+			dto.TotalMS += row.TotalMS
+			byDay[row.Day] = dto
+		}
+	}
+
+	dayDTO := func(day time.Time) usageDayDTO {
+		key := day.Format("2006-01-02")
+		if dto, ok := byDay[key]; ok {
+			return dto
+		}
+		return usageDayDTO{Day: key}
 	}
 
 	resp := &usageResponseDTO{
 		ServerID: serverID,
-		Today:    todayDTO,
+		Today:    dayDTO(today),
 		Days:     make([]usageDayDTO, 0, days),
+		AsOf:     nowUTC.Format(time.RFC3339),
 	}
 	for i := days - 1; i >= 0; i-- {
 		d := today.AddDate(0, 0, -i)
-		dto, err := sumDay(d)
-		if err != nil {
-			return nil, http.StatusInternalServerError, "failed to read usage"
-		}
+		dto := dayDTO(d)
 		resp.Days = append(resp.Days, dto)
 		resp.Calls += dto.Calls
 		resp.ListCalls += dto.ListCalls
@@ -553,17 +580,34 @@ func (s *Server) computeUsage(r *http.Request, userID, serverID string, days int
 	if err != nil {
 		return nil, http.StatusInternalServerError, "failed to read monthly quota"
 	}
-	monthDTO := usageMonthDTO{
-		Month: today.Format("2006-01"),
-		Quota: cloud.FreeTierMonthlyQuota,
-		Used:  monthUsed,
+	resetAt := monthStart.AddDate(0, 1, 0)
+	quota := int64(cloud.FreeTierMonthlyQuota)
+	remaining := quota - monthUsed
+	if remaining < 0 {
+		remaining = 0
 	}
-	monthStart := time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, time.UTC)
-	for d := monthStart; !d.After(today); d = d.AddDate(0, 0, 1) {
-		dto, err := sumDay(d)
-		if err != nil {
-			return nil, http.StatusInternalServerError, "failed to read monthly usage"
+	var percentUsed float64
+	status := "ok"
+	if quota > 0 {
+		percentUsed = math.Round(float64(monthUsed)*1000/float64(quota)) / 10
+		switch {
+		case monthUsed*100 >= quota*cloud.QuotaExhaustedPercent:
+			status = "exhausted"
+		case monthUsed*100 >= quota*cloud.QuotaWarnPercent:
+			status = "warning"
 		}
+	}
+	monthDTO := usageMonthDTO{
+		Month:       today.Format("2006-01"),
+		Quota:       quota,
+		Used:        monthUsed,
+		Remaining:   remaining,
+		PercentUsed: percentUsed,
+		Status:      status,
+		ResetAt:     resetAt.Format(time.RFC3339),
+	}
+	for d := monthStart; !d.After(today); d = d.AddDate(0, 0, 1) {
+		dto := dayDTO(d)
 		monthDTO.Calls += dto.Calls
 		monthDTO.ListCalls += dto.ListCalls
 		monthDTO.Errors += dto.Errors
@@ -590,4 +634,759 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request, user *cloud
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+type usageServerDTO struct {
+	ServerID          string  `json:"server_id"`
+	Name              string  `json:"name"`
+	TodayCalls        int     `json:"today_calls"`
+	Calls             int     `json:"calls"`
+	ListCalls         int     `json:"list_calls"`
+	Errors            int     `json:"errors"`
+	TotalMS           int64   `json:"total_ms"`
+	QuotaSharePercent float64 `json:"quota_share_percent"`
+}
+
+type usageUnattributedDTO struct {
+	Calls     int   `json:"calls"`
+	ListCalls int   `json:"list_calls"`
+	Errors    int   `json:"errors"`
+	TotalMS   int64 `json:"total_ms"`
+}
+
+type usageServersResponseDTO struct {
+	Month        string               `json:"month"`
+	Servers      []usageServerDTO     `json:"servers"`
+	Unattributed usageUnattributedDTO `json:"unattributed"`
+}
+
+func (s *Server) computeUsageServers(ctx context.Context, userID string, monthStart time.Time, servers []*cloud.Server) (*usageServersResponseDTO, error) {
+	nowUTC := s.now().UTC()
+	today := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
+	monthEnd := monthStart.AddDate(0, 1, -1)
+
+	monthRows, err := s.store.UsageByServer(ctx, userID, monthStart, monthEnd)
+	if err != nil {
+		return nil, err
+	}
+
+	todayByServer := map[string]int{}
+	if !today.Before(monthStart) && !today.After(monthEnd) {
+		todayRows, err := s.store.UsageByServer(ctx, userID, today, today)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range todayRows {
+			todayByServer[row.ServerID] = row.Calls
+		}
+	}
+
+	monthByServer := make(map[string]cloud.UsageRow, len(monthRows))
+	for _, row := range monthRows {
+		monthByServer[row.ServerID] = row
+	}
+
+	known := make(map[string]struct{}, len(servers))
+	out := make([]usageServerDTO, 0, len(servers))
+	quota := float64(cloud.FreeTierMonthlyQuota)
+	for _, srv := range servers {
+		known[srv.ID] = struct{}{}
+		m := monthByServer[srv.ID]
+		var share float64
+		if quota > 0 {
+			share = math.Round(float64(m.Calls)*1000/quota) / 10
+		}
+		out = append(out, usageServerDTO{
+			ServerID:          srv.ID,
+			Name:              srv.Name,
+			TodayCalls:        todayByServer[srv.ID],
+			Calls:             m.Calls,
+			ListCalls:         m.ListCalls,
+			Errors:            m.Errors,
+			TotalMS:           m.TotalMS,
+			QuotaSharePercent: share,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].ServerID < out[j].ServerID
+	})
+
+	var unattributed usageUnattributedDTO
+	for _, row := range monthRows {
+		if _, ok := known[row.ServerID]; ok {
+			continue
+		}
+		unattributed.Calls += row.Calls
+		unattributed.ListCalls += row.ListCalls
+		unattributed.Errors += row.Errors
+		unattributed.TotalMS += row.TotalMS
+	}
+
+	return &usageServersResponseDTO{
+		Month:        monthStart.Format("2006-01"),
+		Servers:      out,
+		Unattributed: unattributed,
+	}, nil
+}
+
+func parseUsageMonth(raw string, today time.Time) (time.Time, string) {
+	monthStart := time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, time.UTC)
+	if raw != "" {
+		if len(raw) != 7 {
+			return time.Time{}, "month must be in YYYY-MM format"
+		}
+		parsed, err := time.Parse("2006-01", raw)
+		if err != nil {
+			return time.Time{}, "month must be in YYYY-MM format"
+		}
+		monthStart = time.Date(parsed.Year(), parsed.Month(), 1, 0, 0, 0, 0, time.UTC)
+	}
+	monthEnd := monthStart.AddDate(0, 1, -1)
+	retentionCutoff := today.AddDate(0, 0, -cloud.UsageRetentionDays)
+	if monthEnd.Before(retentionCutoff) {
+		return time.Time{}, "month is outside the 90-day retention window"
+	}
+	return monthStart, ""
+}
+
+func (s *Server) handleUsageServers(w http.ResponseWriter, r *http.Request, user *cloud.User) {
+	ctx := r.Context()
+	nowUTC := s.now().UTC()
+	today := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
+
+	monthStart, errMsg := parseUsageMonth(strings.TrimSpace(r.URL.Query().Get("month")), today)
+	if errMsg != "" {
+		writeJSONError(w, http.StatusBadRequest, errMsg)
+		return
+	}
+
+	servers, err := s.store.ServersForUser(ctx, user.ID)
+	if err != nil {
+		s.logger.Error("usage servers list failed", "user_id", user.ID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to load servers")
+		return
+	}
+	resp, err := s.computeUsageServers(ctx, user.ID, monthStart, servers)
+	if err != nil {
+		s.logger.Error("usage by server failed", "user_id", user.ID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to read usage")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+type usageKeyDTO struct {
+	KeyID       string     `json:"key_id"`
+	Name        string     `json:"name"`
+	KeyPrefix   string     `json:"key_prefix"`
+	Revoked     bool       `json:"revoked"`
+	TodayCalls  int        `json:"today_calls"`
+	Calls       int        `json:"calls"`
+	ListCalls   int        `json:"list_calls"`
+	Errors      int        `json:"errors"`
+	RateLimited int        `json:"rate_limited"`
+	LastUsedAt  *time.Time `json:"last_used_at,omitempty"`
+}
+
+type usageKeysResponseDTO struct {
+	Month string        `json:"month"`
+	Keys  []usageKeyDTO `json:"keys"`
+}
+
+func (s *Server) computeUsageKeys(ctx context.Context, userID string, monthStart time.Time, keys []*cloud.APIKey) (*usageKeysResponseDTO, error) {
+	nowUTC := s.now().UTC()
+	today := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
+	todayStr := today.Format("2006-01-02")
+	monthEnd := monthStart.AddDate(0, 1, -1)
+	inCurrentMonth := !today.Before(monthStart) && !today.After(monthEnd)
+
+	rows, err := s.store.KeyUsageForUser(ctx, userID, monthStart, monthEnd)
+	if err != nil {
+		return nil, err
+	}
+
+	type keyTotals struct {
+		todayCalls  int
+		calls       int
+		listCalls   int
+		errors      int
+		rateLimited int
+	}
+	byKey := make(map[string]*keyTotals, len(keys))
+	for _, row := range rows {
+		tot := byKey[row.KeyID]
+		if tot == nil {
+			tot = &keyTotals{}
+			byKey[row.KeyID] = tot
+		}
+		tot.calls += row.Calls
+		tot.listCalls += row.ListCalls
+		tot.errors += row.Errors
+		tot.rateLimited += row.RateLimited
+		if inCurrentMonth && row.Day == todayStr {
+			tot.todayCalls += row.Calls
+		}
+	}
+
+	out := make([]usageKeyDTO, 0, len(keys))
+	for _, k := range keys {
+		var tot keyTotals
+		if t := byKey[k.ID]; t != nil {
+			tot = *t
+		}
+		var lastUsed *time.Time
+		if k.LastUsedAt != nil {
+			t := k.LastUsedAt.UTC()
+			lastUsed = &t
+		}
+		out = append(out, usageKeyDTO{
+			KeyID:       k.ID,
+			Name:        k.Name,
+			KeyPrefix:   k.KeyPrefix,
+			Revoked:     k.Revoked(),
+			TodayCalls:  tot.todayCalls,
+			Calls:       tot.calls,
+			ListCalls:   tot.listCalls,
+			Errors:      tot.errors,
+			RateLimited: tot.rateLimited,
+			LastUsedAt:  lastUsed,
+		})
+	}
+
+	return &usageKeysResponseDTO{
+		Month: monthStart.Format("2006-01"),
+		Keys:  out,
+	}, nil
+}
+
+func (s *Server) handleUsageKeys(w http.ResponseWriter, r *http.Request, user *cloud.User) {
+	ctx := r.Context()
+	nowUTC := s.now().UTC()
+	today := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
+
+	monthStart, errMsg := parseUsageMonth(strings.TrimSpace(r.URL.Query().Get("month")), today)
+	if errMsg != "" {
+		writeJSONError(w, http.StatusBadRequest, errMsg)
+		return
+	}
+
+	keys, err := s.store.KeysForUser(ctx, user.ID)
+	if err != nil {
+		s.logger.Error("usage keys list failed", "user_id", user.ID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to load keys")
+		return
+	}
+	resp, err := s.computeUsageKeys(ctx, user.ID, monthStart, keys)
+	if err != nil {
+		s.logger.Error("usage by key failed", "user_id", user.ID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to read key usage")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+const (
+	alertsWindowDays = 30
+	alertsMaxLimit   = 100
+)
+
+type alertDTO struct {
+	ID           string     `json:"id"`
+	Rule         string     `json:"rule"`
+	Subject      string     `json:"subject"`
+	SubjectLabel string     `json:"subject_label"`
+	State        string     `json:"state"`
+	Value        float64    `json:"value"`
+	Threshold    float64    `json:"threshold"`
+	FirstFiredAt time.Time  `json:"first_fired_at"`
+	LastFiredAt  time.Time  `json:"last_fired_at"`
+	ResolvedAt   *time.Time `json:"resolved_at"`
+	AckedAt      *time.Time `json:"acked_at"`
+	Notified     bool       `json:"notified"`
+}
+
+func resolveAlertSubjectLabel(a *cloud.Alert, serverNames, keyNames map[string]string, channelHost string) string {
+	switch alerts.RuleID(a.Rule) {
+	case alerts.RuleQuota80, alerts.RuleQuota100:
+		return "monthly quota"
+	case alerts.RuleBackendDown, alerts.RuleBackendDegraded, alerts.RuleServer5xxRate:
+		if name := serverNames[a.Subject]; name != "" {
+			return name
+		}
+		return a.Subject
+	case alerts.RuleKeyRateLimited:
+		if name := keyNames[a.Subject]; name != "" {
+			return name
+		}
+		return a.Subject
+	case alerts.RuleChannelFailing:
+		if channelHost != "" {
+			return channelHost
+		}
+		return "webhook channel"
+	default:
+		return a.Subject
+	}
+}
+
+func cloneUTCTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	v := t.UTC()
+	return &v
+}
+
+func (s *Server) computeTenantAlerts(
+	ctx context.Context,
+	userID, stateFilter string,
+	servers []*cloud.Server,
+	keys []*cloud.APIKey,
+) ([]alertDTO, error) {
+	since := s.now().UTC().AddDate(0, 0, -alertsWindowDays)
+	rows, err := s.store.AlertsForUser(ctx, userID, since, stateFilter)
+	if err != nil {
+		return nil, err
+	}
+
+	// Defense in depth: strictly tenant-scope rows owned by this user, capped at 100.
+	filtered := make([]*cloud.Alert, 0, len(rows))
+	var needServers, needKeys, needChannel bool
+	for _, a := range rows {
+		if a == nil || a.Scope != string(alerts.ScopeTenant) || a.UserID != userID {
+			continue
+		}
+		filtered = append(filtered, a)
+		switch alerts.RuleID(a.Rule) {
+		case alerts.RuleBackendDown, alerts.RuleBackendDegraded, alerts.RuleServer5xxRate:
+			needServers = true
+		case alerts.RuleKeyRateLimited:
+			needKeys = true
+		case alerts.RuleChannelFailing:
+			needChannel = true
+		}
+		if len(filtered) >= alertsMaxLimit {
+			break
+		}
+	}
+
+	var serverNames map[string]string
+	if needServers {
+		if servers == nil {
+			servers, err = s.store.ServersForUser(ctx, userID)
+			if err != nil {
+				return nil, err
+			}
+		}
+		serverNames = make(map[string]string, len(servers))
+		for _, srv := range servers {
+			serverNames[srv.ID] = srv.Name
+		}
+	}
+
+	var keyNames map[string]string
+	if needKeys {
+		if keys == nil {
+			keys, err = s.store.KeysForUser(ctx, userID)
+			if err != nil {
+				return nil, err
+			}
+		}
+		keyNames = make(map[string]string, len(keys))
+		for _, k := range keys {
+			if k.Name != "" {
+				keyNames[k.ID] = k.Name
+			} else {
+				keyNames[k.ID] = k.KeyPrefix
+			}
+		}
+	}
+
+	var channelHost string
+	if needChannel {
+		ch, err := s.store.AlertChannelForUser(ctx, userID)
+		if err != nil && !errors.Is(err, cloud.ErrNotFound) {
+			return nil, err
+		}
+		if ch != nil {
+			channelHost = ch.URLHost
+		}
+	}
+
+	out := make([]alertDTO, 0, len(filtered))
+	for _, a := range filtered {
+		out = append(out, alertDTO{
+			ID:           a.ID,
+			Rule:         a.Rule,
+			Subject:      a.Subject,
+			SubjectLabel: resolveAlertSubjectLabel(a, serverNames, keyNames, channelHost),
+			State:        a.State,
+			Value:        a.Value,
+			Threshold:    a.Threshold,
+			FirstFiredAt: a.FirstFiredAt.UTC(),
+			LastFiredAt:  a.LastSeenAt.UTC(),
+			ResolvedAt:   cloneUTCTimePtr(a.ResolvedAt),
+			AckedAt:      cloneUTCTimePtr(a.AckedAt),
+			Notified:     a.LastNotifiedAt != nil,
+		})
+	}
+	return out, nil
+}
+
+func (s *Server) handleListAlerts(w http.ResponseWriter, r *http.Request, user *cloud.User) {
+	state := strings.TrimSpace(r.URL.Query().Get("state"))
+	switch state {
+	case "", "all":
+		state = "all"
+	case "firing":
+	default:
+		writeJSONError(w, http.StatusBadRequest, "state must be firing or all")
+		return
+	}
+
+	list, err := s.computeTenantAlerts(r.Context(), user.ID, state, nil, nil)
+	if err != nil {
+		s.logger.Error("list alerts failed", "user_id", user.ID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to list alerts")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"alerts": list})
+}
+
+func hasJSONContentType(r *http.Request) bool {
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(mediaType, "application/json")
+}
+
+func (s *Server) handleAckAlert(w http.ResponseWriter, r *http.Request, user *cloud.User) {
+	if !hasJSONContentType(r) {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return
+	}
+	if r.Body != nil {
+		var ignored struct{}
+		if err := decodeJSONBody(w, r, &ignored); err != nil && !errors.Is(err, io.EOF) {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+	}
+	id := r.PathValue("id")
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing alert id")
+		return
+	}
+	ackedAt := s.now().UTC()
+	if err := s.store.AckAlert(r.Context(), user.ID, id, ackedAt); err != nil {
+		switch {
+		case errors.Is(err, cloud.ErrNotFound):
+			writeJSONError(w, http.StatusNotFound, "alert not found")
+		case errors.Is(err, cloud.ErrAlreadyAcked):
+			writeJSONError(w, http.StatusConflict, "alert is already acknowledged")
+		default:
+			s.logger.Error("ack alert failed", "user_id", user.ID, "alert_id", id, "error", err)
+			writeJSONError(w, http.StatusInternalServerError, "failed to acknowledge alert")
+		}
+		return
+	}
+	s.logger.Info("alert acknowledged", "user_id", user.ID, "alert_id", id)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":       id,
+		"status":   "acked",
+		"acked_at": ackedAt,
+	})
+}
+
+type alertChannelDTO struct {
+	Configured          bool       `json:"configured"`
+	Kind                string     `json:"kind"`
+	Format              string     `json:"format"`
+	URLHost             string     `json:"url_host"`
+	Enabled             bool       `json:"enabled"`
+	LastSuccessAt       *time.Time `json:"last_success_at"`
+	LastFailureAt       *time.Time `json:"last_failure_at"`
+	ConsecutiveFailures int        `json:"consecutive_failures"`
+}
+
+type alertChannelPutDTO struct {
+	alertChannelDTO
+	Secret string `json:"secret,omitempty"`
+}
+
+type alertChannelInput struct {
+	URL          string `json:"url"`
+	Format       string `json:"format"`
+	Enabled      *bool  `json:"enabled"`
+	RotateSecret bool   `json:"rotate_secret"`
+}
+
+type alertChannelTestDTO struct {
+	Delivered  bool   `json:"delivered"`
+	HTTPStatus int    `json:"http_status"`
+	ErrorClass string `json:"error_class"`
+}
+
+func toAlertChannelDTO(ch *cloud.AlertChannel) alertChannelDTO {
+	if ch == nil {
+		return alertChannelDTO{
+			Configured: false,
+			Kind:       "webhook",
+		}
+	}
+	kind := ch.Kind
+	if kind == "" {
+		kind = "webhook"
+	}
+	return alertChannelDTO{
+		Configured:          true,
+		Kind:                kind,
+		Format:              ch.Format,
+		URLHost:             ch.URLHost,
+		Enabled:             ch.Enabled,
+		LastSuccessAt:       cloneUTCTimePtr(ch.LastSuccessAt),
+		LastFailureAt:       cloneUTCTimePtr(ch.LastFailureAt),
+		ConsecutiveFailures: ch.ConsecutiveFailures,
+	}
+}
+
+func (s *Server) handleGetAlertChannel(w http.ResponseWriter, r *http.Request, user *cloud.User) {
+	ch, err := s.store.AlertChannelForUser(r.Context(), user.ID)
+	if err != nil {
+		if errors.Is(err, cloud.ErrNotFound) {
+			writeJSON(w, http.StatusOK, toAlertChannelDTO(nil))
+			return
+		}
+		s.logger.Error("get alert channel failed", "user_id", user.ID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to load alert channel")
+		return
+	}
+	writeJSON(w, http.StatusOK, toAlertChannelDTO(ch))
+}
+
+func (s *Server) handlePutAlertChannel(w http.ResponseWriter, r *http.Request, user *cloud.User) {
+	if !hasJSONContentType(r) {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return
+	}
+	var in alertChannelInput
+	if err := decodeJSONBody(w, r, &in); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	existing, err := s.store.AlertChannelForUser(r.Context(), user.ID)
+	if err != nil && !errors.Is(err, cloud.ErrNotFound) {
+		s.logger.Error("load alert channel for update failed", "user_id", user.ID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to load alert channel")
+		return
+	}
+
+	rawURL := strings.TrimSpace(in.URL)
+	format := strings.TrimSpace(in.Format)
+
+	var targetURL, targetHost string
+	urlChanged := false
+	if rawURL != "" {
+		host, err := validateWebhookURL(r.Context(), rawURL, s.ssrfLookup)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "webhook URL is not allowed: must be a public https address")
+			return
+		}
+		targetURL = rawURL
+		targetHost = host
+		urlChanged = existing != nil && existing.URL != targetURL
+	} else if existing != nil {
+		targetURL = existing.URL
+		targetHost = existing.URLHost
+	} else {
+		writeJSONError(w, http.StatusBadRequest, "webhook URL is not allowed: must be a public https address")
+		return
+	}
+
+	switch format {
+	case "":
+		if existing != nil && existing.Format != "" {
+			format = existing.Format
+		} else {
+			format = "json"
+		}
+	case "json", "slack", "discord":
+	default:
+		writeJSONError(w, http.StatusBadRequest, "format must be json, slack, or discord")
+		return
+	}
+
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	} else if existing != nil {
+		enabled = existing.Enabled
+	}
+
+	var secret, returnedSecret string
+	if existing == nil || in.RotateSecret {
+		secret, err = generateWebhookSecret()
+		if err != nil {
+			s.logger.Error("generate webhook secret failed", "user_id", user.ID, "error", err)
+			writeJSONError(w, http.StatusInternalServerError, "failed to generate signing secret")
+			return
+		}
+		returnedSecret = secret
+	} else {
+		secret = existing.Secret
+	}
+
+	now := s.now().UTC()
+	ch := &cloud.AlertChannel{
+		UserID:    user.ID,
+		Kind:      "webhook",
+		Format:    format,
+		URL:       targetURL,
+		URLHost:   targetHost,
+		Secret:    secret,
+		Enabled:   enabled,
+		UpdatedAt: now,
+	}
+	if existing == nil {
+		ch.CreatedAt = now
+	} else {
+		ch.LastSuccessAt = existing.LastSuccessAt
+		ch.LastFailureAt = existing.LastFailureAt
+		if urlChanged || (!existing.Enabled && enabled) {
+			ch.ConsecutiveFailures = 0
+		} else {
+			ch.ConsecutiveFailures = existing.ConsecutiveFailures
+		}
+	}
+
+	saved, err := s.store.UpsertAlertChannel(r.Context(), ch)
+	if err != nil {
+		s.logger.Error("upsert alert channel failed", "user_id", user.ID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to save alert channel")
+		return
+	}
+
+	// Never log URL or signing secret; url_host only.
+	s.logger.Info("alert channel saved",
+		"user_id", user.ID,
+		"channel_id", saved.ID,
+		"format", saved.Format,
+		"url_host", saved.URLHost,
+		"enabled", saved.Enabled,
+		"secret_rotated", returnedSecret != "",
+	)
+	writeJSON(w, http.StatusOK, alertChannelPutDTO{
+		alertChannelDTO: toAlertChannelDTO(saved),
+		Secret:          returnedSecret,
+	})
+}
+
+func (s *Server) handleDeleteAlertChannel(w http.ResponseWriter, r *http.Request, user *cloud.User) {
+	if !hasJSONContentType(r) {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return
+	}
+	if r.Body != nil {
+		var ignored struct{}
+		if err := decodeJSONBody(w, r, &ignored); err != nil && !errors.Is(err, io.EOF) {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+	}
+	if err := s.store.DeleteAlertChannel(r.Context(), user.ID); err != nil {
+		if errors.Is(err, cloud.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "alert channel not found")
+			return
+		}
+		s.logger.Error("delete alert channel failed", "user_id", user.ID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to delete alert channel")
+		return
+	}
+	s.logger.Info("alert channel deleted", "user_id", user.ID)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleTestAlertChannel(w http.ResponseWriter, r *http.Request, user *cloud.User) {
+	if !hasJSONContentType(r) {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return
+	}
+	if r.Body != nil {
+		var ignored struct{}
+		if err := decodeJSONBody(w, r, &ignored); err != nil && !errors.Is(err, io.EOF) {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+	}
+
+	ch, err := s.store.AlertChannelForUser(r.Context(), user.ID)
+	if err != nil {
+		if errors.Is(err, cloud.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "alert channel not found")
+			return
+		}
+		s.logger.Error("load alert channel for test failed", "user_id", user.ID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to load alert channel")
+		return
+	}
+
+	if !s.testChannelLimiter.allow(user.ID) {
+		writeJSONError(w, http.StatusTooManyRequests, "test webhook rate limit exceeded (max 5 per hour)")
+		return
+	}
+
+	now := s.now().UTC()
+	eventID, err := generateWebhookEventID()
+	if err != nil {
+		s.logger.Error("generate webhook event id failed", "user_id", user.ID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to create test event")
+		return
+	}
+	var dashboardURL string
+	if s.publicBaseURL != "" {
+		dashboardURL = s.publicBaseURL + "/dashboard"
+	}
+	payload := webhookPayload{
+		Version:      webhookPayloadVersion,
+		ID:           eventID,
+		Event:        "test",
+		Rule:         "test",
+		Scope:        string(alerts.ScopeTenant),
+		UserID:       user.ID,
+		Subject:      user.ID,
+		SubjectLabel: "webhook channel",
+		Value:        0,
+		Threshold:    0,
+		Period:       now.Format("2006-01-02"),
+		FiredAt:      now,
+		ResolvedAt:   nil,
+		DashboardURL: dashboardURL,
+	}
+
+	res := s.webhookSender.Send(r.Context(), ch, eventID, payload)
+	// Never log URL, signing secret, or raw transport error (url.Error includes full URL).
+	s.logger.Info("alert channel test send",
+		"user_id", user.ID,
+		"channel_id", ch.ID,
+		"url_host", ch.URLHost,
+		"delivered", res.Delivered,
+		"http_status", res.HTTPStatus,
+		"error_class", res.ErrorClass,
+	)
+	writeJSON(w, http.StatusOK, alertChannelTestDTO{
+		Delivered:  res.Delivered,
+		HTTPStatus: res.HTTPStatus,
+		ErrorClass: res.ErrorClass,
+	})
 }

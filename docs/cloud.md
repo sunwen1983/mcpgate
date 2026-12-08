@@ -1,0 +1,140 @@
+# mcpgate Cloud Control Plane
+
+`cmd/cloud` is the control plane for mcpgate Cloud (M1). It serves GitHub OAuth sign-in, session-backed tenant management (`/dashboard` and `/api/v1/*`), read-only operator views (`/operator` and `/api/v1/operator/*`), and background jobs for alert evaluation/delivery and 90-day retention pruning. It shares one SQLite tenant store with `mcpgate -cloud` and communicates with the local gateway over loopback for reload pokes and live health snapshots. OSS gateway YAML configuration is documented separately in [configuration.md](configuration.md); this document covers cloud control-plane flags and `MGK_*` environment variables.
+
+## Features covered
+
+- **Tenant dashboard (`/dashboard` and `/api/v1/*`)**: Server-rendered HTML and session-authenticated JSON endpoints showing monthly usage against the free-tier quota and UTC reset date, per-server and per-key usage, passive breaker-based server health, server/key CRUD, and firing alerts.
+- **Operator dashboard (`/operator`) and operator JSON API (`/api/v1/operator/*`)**: Read-only views of tenant counts, quota exhaustion, aggregate backend health (upstream host only), gateway error rates, key abuse signals, alert history, and retention runs. `/operator` requires an allowlisted GitHub session (`MGK_OPERATOR_GITHUB_IDS`; all other requests receive 404), while `/api/v1/operator/*` accepts either `MGK_OPERATOR_KEY` (`X-API-Key` or `Authorization: Bearer`) or an allowlisted GitHub session.
+- **Alerting and webhook channels**: A 60-second background evaluator in `cmd/cloud` evaluates fixed M1 rules (quota 80%/100%, backend down/degraded, server and gateway 5xx rates, key rate-limit/wrong-tenant abuse, gateway unreachability, stale usage flushes, and failing channels) with state persisted in SQLite so restarts do not duplicate notifications. Alerts always appear in the dashboard, and tenants can configure one HTTPS webhook channel (`json`, `slack`, or `discord`) signed with HMAC-SHA256 (`X-Mcpgate-Signature`), with SSRF protection, 4-attempt backoff retry, and per-tenant daily delivery caps.
+
+For the complete design, schemas, rule thresholds, and security model, see [dashboards-alerting-spec.md](dashboards-alerting-spec.md).
+
+## Running `cmd/cloud`
+
+### Command-line flags
+
+| Flag | Required | Default | Description |
+|---|---|---|---|
+| `-db` | yes | *(none)* | Path to the SQLite tenant store shared with `mcpgate -cloud`. Process exits with code 1 if omitted. |
+| `-addr` | no | `:8081` | Listen address for the control-plane HTTP server. |
+| `-gateway-poke-url` | no | `http://127.0.0.1:8080/admin/tenants/reload` | Local gateway endpoint poked (`POST`) after server/key mutations. |
+| `-gateway-health-url` | no | `http://127.0.0.1:8080/admin/tenants/health` | Local gateway endpoint polled (`GET`) for per-tenant breaker and 5-minute health snapshots. |
+
+### Example invocation
+
+Use placeholders below; supply real secret values only through your runtime environment or secret manager (never commit them):
+
+```bash
+MGK_ENC_KEY="<64-hex-char-aes-256-key>" \
+MGK_GITHUB_CLIENT_ID="<github-oauth-client-id>" \
+MGK_GITHUB_CLIENT_SECRET="<github-oauth-client-secret>" \
+MGK_OAUTH_CALLBACK_URL="https://<app>.fly.dev/auth/github/callback" \
+MGK_TENANT_RELOAD_SECRET="<shared-loopback-secret>" \
+MGK_PUBLIC_BASE_URL="https://<app>.fly.dev" \
+MGK_OPERATOR_KEY="<long-random-operator-secret>" \
+MGK_OPERATOR_GITHUB_IDS="44888483" \
+MGK_OPERATOR_WEBHOOK_URL="<https-operator-webhook-url>" \
+MGK_OPERATOR_WEBHOOK_FORMAT="slack" \
+./cloud -db /data/tenants.db -addr :8081
+```
+
+## Environment variables
+
+All cloud control-plane environment variables are read with `os.Getenv` at startup. Variables marked **shared with `mcpgate -cloud`** must be set to the same value in both processes.
+
+### `MGK_ENC_KEY`
+
+- **Required:** yes (shared with `mcpgate -cloud`).
+- **Format:** 32-byte AES-256 key encoded as 64 hexadecimal characters (for example, output of `openssl rand -hex 32`).
+- **Purpose:** Encrypts sensitive columns at rest in SQLite with AES-256-GCM: tenant backend credentials (`servers.auth_*_enc`) and tenant alert webhook URLs and signing secrets (`alert_channels.url_enc`, `alert_channels.secret_enc`).
+- **When unset:** `cloud.EncryptionKeyFromEnv` returns an error and `cmd/cloud` exits immediately with code 1.
+- **When wrong:** Non-hex values or decoded lengths other than 32 bytes cause startup to exit with code 1. Changing the key on an existing database makes previously encrypted credentials and webhook channels undecryptable.
+- **Security:** Never log it, never commit it, and never store it in a configuration file.
+
+### `MGK_GITHUB_CLIENT_ID`
+
+- **Required:** optional at startup; required for GitHub OAuth sign-in.
+- **Format:** GitHub OAuth App Client ID string.
+- **When unset:** Logs a `WARN` (`GitHub OAuth env vars incomplete: /auth/github/* will return 503`); `/auth/github/login` and `/auth/github/callback` return HTTP 503. `/healthz`, existing sessions, and `MGK_OPERATOR_KEY` API calls continue to work.
+- **When wrong:** GitHub rejects the authorization redirect or token exchange (HTTP 502 on `/auth/github/callback`), preventing browser sign-in to `/dashboard` and `/operator`.
+
+### `MGK_GITHUB_CLIENT_SECRET`
+
+- **Required:** optional at startup; required for GitHub OAuth sign-in.
+- **Format:** GitHub OAuth App Client Secret string.
+- **When unset:** Same as `MGK_GITHUB_CLIENT_ID`: logs a `WARN` and `/auth/github/*` returns HTTP 503.
+- **When wrong:** Token exchange with GitHub fails (HTTP 502 on `/auth/github/callback`), preventing browser sign-in.
+- **Security:** Secret credential — never log it or commit it.
+
+### `MGK_OAUTH_CALLBACK_URL`
+
+- **Required:** optional at startup; required for GitHub OAuth sign-in.
+- **Format:** Absolute callback URL matching the GitHub OAuth App's configured authorization callback URL (e.g. `https://<app>.fly.dev/auth/github/callback`). OAuth requests scope `read:user`.
+- **When unset:** Same as `MGK_GITHUB_CLIENT_ID`: logs a `WARN` and `/auth/github/*` returns HTTP 503.
+- **When wrong:** GitHub rejects the OAuth redirect with a redirect URI mismatch, or redirects users to the wrong host/path.
+
+### `MGK_TENANT_RELOAD_SECRET`
+
+- **Required:** optional (recommended in production; shared with `mcpgate -cloud`).
+- **Format:** Non-empty shared secret string sent in the `X-Tenant-Reload-Secret` header to the gateway's loopback-only `/admin/tenants/reload` and `/admin/tenants/health` endpoints.
+- **When unset:** Logs a `WARN`; reload pokes after mutations are disabled (the gateway's 60-second poll still refreshes tenant config), and the gateway health client skips requests and returns no snapshot, so server health shows as `unknown` in `/api/v1/servers` and `/dashboard` (and the evaluator fires `gateway_unreachable` after 3 consecutive ticks).
+- **When wrong:** If it does not match the gateway's `MGK_TENANT_RELOAD_SECRET`, the gateway returns HTTP 401 on reload pokes and health fetches (logged as `WARN`, non-fatal); reloads fall back to the 60-second poll and server health stays `unknown`.
+- **Security:** Never log it and never commit it.
+
+### `MGK_PUBLIC_BASE_URL`
+
+- **Required:** optional.
+- **Format:** Public origin URL (e.g. `https://<app>.fly.dev`). Surrounding whitespace and any trailing `/` are trimmed.
+- **Purpose:** Used to build `dashboard_url` (`<MGK_PUBLIC_BASE_URL>/dashboard`) in alert webhook payloads (including test webhooks) and to prefix displayed gateway paths on `/dashboard`.
+- **When unset:** Alert webhook payloads carry an empty `dashboard_url` (no link appended to Slack/Discord summaries), and dashboard server paths render without an origin prefix.
+- **When wrong:** Alert notifications and displayed gateway URLs contain broken or incorrect links.
+
+### `MGK_OPERATOR_WEBHOOK_URL`
+
+- **Required:** optional.
+- **Format:** Public `https://` webhook URL (for example, a Slack or Discord incoming webhook or a generic HTTPS receiver). Surrounding whitespace is trimmed.
+- **When unset:** Operator-scope alerts emit only a structured `WARN` log line (`msg="operator alert"`) and make no outbound HTTP call (the delivery row is marked `suppressed`).
+- **When wrong:** Non-`https` URLs or URLs resolving to loopback, private, or link-local/metadata addresses are rejected by the SSRF guard (`error_class="ssrf_blocked"`). Unreachable endpoints or non-2xx responses (including 3xx redirects, which are not followed) fail with retry backoff (`1m`, `5m`, `30m`, up to 4 attempts total) and log `WARN` with `error_class` only. Operator env deliveries do not send an HMAC signature header.
+- **Security:** Treat as a bearer secret (especially Slack/Discord webhook URLs). It is never logged and never returned in any API response or HTML page.
+
+### `MGK_OPERATOR_WEBHOOK_FORMAT`
+
+- **Required:** optional (only relevant when `MGK_OPERATOR_WEBHOOK_URL` is set).
+- **Format:** `json`, `slack`, or `discord` (trimmed and lowercased on load).
+  - `json`: version 1 structured JSON alert payload (`webhookPayload`).
+  - `slack`: `{"text": "<summary>"}`.
+  - `discord`: `{"content": "<summary>"}`.
+- **Default when unset:** `json`.
+- **When wrong:** Any value other than `""`, `json`, `slack`, or `discord` causes webhook payload formatting to fail with an unsupported format error; every operator delivery attempt fails (`error_class="conn"`, retried up to 4 attempts before marking `failed`) without crashing the control plane.
+
+### `MGK_OPERATOR_KEY`
+
+- **Required:** optional (shared with `mcpgate -cloud`, which also uses it for `/metrics` and `/admin/*`).
+- **Format:** Long random secret string (placeholder: `MGK_OPERATOR_KEY=<a long random secret>`). Compared in constant time (`subtle.ConstantTimeCompare`).
+- **Usage:** Accepted **only** via the `X-API-Key` or `Authorization: Bearer` request header on `/api/v1/operator/*`. Never accepted via a `?key=` query parameter or a cookie, and never accepted for `GET /operator` HTML. All `/api/v1/operator/*` responses set `Cache-Control: no-store`.
+- **When unset:** Disables operator key authentication (fail closed); key-based requests to `/api/v1/operator/*` return HTTP 401 (allowlisted GitHub sessions still work if `MGK_OPERATOR_GITHUB_IDS` is set).
+- **When wrong:** Mismatched keys return HTTP 401 on `/api/v1/operator/*`.
+- **Security:** Read from env only. Never logged, never returned in any response, and never committed.
+
+### `MGK_OPERATOR_GITHUB_IDS`
+
+- **Required:** optional.
+- **Format:** Comma-separated list of positive numeric GitHub user IDs (whitespace trimmed; empty entries skipped). Numeric IDs are used rather than usernames because GitHub logins can be renamed.
+  - Deploy example for owner `sunwen1983`: `MGK_OPERATOR_GITHUB_IDS=44888483` (GitHub user ID `44888483`, verified via the GitHub API on 2026-12-08; supplied via env only and not hardcoded in Go).
+- **When unset:** Disables operator session authentication (fail closed). `GET /operator` returns HTTP 404 for all users, and GitHub sessions cannot access `/api/v1/operator/*`.
+- **When wrong:** Non-numeric or non-positive entries are ignored with a `WARN` log (`ignoring invalid MGK_OPERATOR_GITHUB_IDS entry`). If an operator's GitHub ID is missing or mistyped, their signed-in session receives HTTP 404 on `/operator` and HTTP 401 on `/api/v1/operator/*`.
+- **Security:** Numeric GitHub IDs are not secrets, but configuring the allowlist strictly via environment variable keeps it out of the database and uneditable from any UI.
+
+## Deploy status
+
+The fly.io deployment steps for Slice D18 are **pending** because Cloud M1 Slice 5 (fly.io deploy) is currently paused. No `fly.toml` changes, fly secrets, or live deploys have been performed.
+
+The following manual acceptance checks from [dashboards-alerting-spec.md](dashboards-alerting-spec.md) (§7 Slice D18) remain **to do** once the fly.io deploy resumes:
+
+1. Verify `fly.toml` maps no public port to the gateway's `/admin/tenants/health` beyond what `:8080` already exposes, and confirm a request from outside the Machine to `/admin/tenants/health` returns HTTP 403 (loopback check).
+2. Send a live `POST /api/v1/alert-channel/test` to a real Slack or Discord webhook and confirm delivery.
+3. Verify `GET /operator` loads for the allowlisted GitHub account (`44888483`) and returns HTTP 404 for a second, non-allowlisted GitHub account.
+4. Force a `quota_80` alert on a test tenant and verify it appears in `/dashboard` and arrives at the configured webhook within 2 evaluator ticks.
+5. Restart the Machine and confirm no duplicate alert notifications are sent.
+6. Confirm the deployment remains one fly.io Machine at zero spend.
