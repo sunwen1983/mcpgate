@@ -128,9 +128,33 @@ All cloud control-plane environment variables are read with `os.Getenv` at start
 
 ## Deploy status
 
-The fly.io deployment steps for Slice D18 are **pending** because Cloud M1 Slice 5 (fly.io deploy) is currently paused. No `fly.toml` changes, fly secrets, or live deploys have been performed.
+Cloud M1 Slice 5 deployed the control plane + gateway to fly.io as one
+Machine (app `mcpgate-cloud`, `https://mcpgate-cloud.fly.dev`, region `sjc`,
+shared-cpu-1x 256MB, no volume — SQLite lives on the Machine rootfs; loss on
+redeploy is accepted and disclosed for M1). The image is built from
+`Dockerfile.cloud` (no local Docker in the build VM; see the Slice 5 notes
+below) and the Machine runs `deploy/entrypoint.sh`: loopback-only echo
+backend on `127.0.0.1:9000`, cloud-mode gateway on `:8080`, control plane
+on `:8081`.
 
-The following manual acceptance checks from [dashboards-alerting-spec.md](dashboards-alerting-spec.md) (§7 Slice D18) remain **to do** once the fly.io deploy resumes:
+Secrets set (names only, never values): `MGK_ENC_KEY`,
+`MGK_OPERATOR_KEY`, `MGK_OPERATOR_GITHUB_IDS=44888483`,
+`MGK_OAUTH_CALLBACK_URL=https://mcpgate-cloud.fly.dev/auth/github/callback`,
+`MGK_TENANT_RELOAD_SECRET` (shared by gateway + control plane for the
+`POST /admin/tenants/reload` poke, header `X-Tenant-Reload-Secret`).
+GitHub OAuth app NOT registered yet, so the control plane fails closed:
+`/login` returns 503 until the owner registers the app with callback URL
+`https://mcpgate-cloud.fly.dev/auth/github/callback`.
+
+Slice 5 build note: this VM cannot reach flyctl's remote builders (Depot
+and classic WireGuard both fail the TLS handshake on their dialers), so the
+image was assembled without Docker (alpine:3.21 base pulled from Docker Hub
++ app layer with the three static binaries, entrypoint, gateway config, and
+the CA bundle) and pushed to `registry.fly.io/mcpgate-cloud:<tag>`, then
+deployed with `flyctl deploy --image`. Spend after deploy: $0, inside the
+$5/mo free allowance; one Machine.
+
+The following manual acceptance checks from [dashboards-alerting-spec.md](dashboards-alerting-spec.md) (§7 Slice D18) remain **to do** (they need the OAuth app + a real webhook):
 
 1. Verify `fly.toml` maps no public port to the gateway's `/admin/tenants/health` beyond what `:8080` already exposes, and confirm a request from outside the Machine to `/admin/tenants/health` returns HTTP 403 (loopback check).
 2. Send a live `POST /api/v1/alert-channel/test` to a real Slack or Discord webhook and confirm delivery.

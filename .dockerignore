@@ -1,5 +1,7 @@
 .git
 .github
+dist
 docs
 demo
+launch
 *.md
