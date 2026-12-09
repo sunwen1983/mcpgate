@@ -5,7 +5,7 @@
         "run",
         "--rm",
         "-i",
-        "ghcr.io/sunwen1983/mcpgate:0.3.1",
+        "ghcr.io/sunwen1983/mcpgate:0.3.2",
         "-config",
         "/app/config.yaml",
         "-stdio"
