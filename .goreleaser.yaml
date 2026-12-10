@@ -39,8 +39,7 @@ checksum:
   name_template: "{{ .ProjectName }}_{{ .Version }}_checksums.txt"
   algorithm: sha256
 
-# Default changelog (git log). The release notes are edited by hand
-# before the v0.3.0 relaunch.
+# Default changelog (git log). Release notes are edited by hand per release.
 release:
   draft: false
   prerelease: auto
