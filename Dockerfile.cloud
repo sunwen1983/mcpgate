@@ -13,7 +13,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/mcpgate ./cmd/mcpg
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/cloud ./cmd/cloud \
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/echo-backend ./examples/echo-backend
 
-FROM alpine:3.21
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates
 WORKDIR /app
 COPY --from=build /out/mcpgate /out/cloud /out/echo-backend /app/
