@@ -417,16 +417,15 @@ func TestServersHealthTenantIsolation(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("GET /api/v1/servers status = %d", rr.Code)
 	}
-	body := rr.Body.String()
-	for _, forbidden := range []string{bGH.ID, bPrivate.ID, "secret-b-server", "999", "888", "777"} {
-		if strings.Contains(body, forbidden) {
-			t.Fatalf("tenant A response leaked tenant B data %q: %s", forbidden, body)
-		}
-	}
-
+	// NOTE: do NOT assert "no tenant B data" with strings.Contains over the
+	// raw body: created_at/updated_at are RFC3339Nano timestamps whose
+	// nanosecond digits can contain the sentinel values 888/999/777
+	// (e.g. "...01.357538888Z"), which false-positived ~5% of runs and
+	// failed CI run #132. Check the decoded structure instead.
 	var resp struct {
 		Servers []struct {
 			ID     string         `json:"id"`
+			Name   string         `json:"name"`
 			Health map[string]any `json:"health"`
 		} `json:"servers"`
 	}
@@ -435,6 +434,19 @@ func TestServersHealthTenantIsolation(t *testing.T) {
 	}
 	if len(resp.Servers) != 2 {
 		t.Fatalf("servers len = %d, want 2", len(resp.Servers))
+	}
+	for _, s := range resp.Servers {
+		if s.ID == bGH.ID || s.ID == bPrivate.ID {
+			t.Fatalf("tenant A response leaked tenant B server %q", s.ID)
+		}
+		if s.Name == "secret-b-server" {
+			t.Fatalf("tenant A response leaked tenant B server name %q", s.Name)
+		}
+		for _, k := range []string{"requests_5m", "errors_5xx_5m"} {
+			if v, ok := s.Health[k].(float64); ok && (v == 888 || v == 999 || v == 777) {
+				t.Fatalf("tenant A response leaked tenant B health %s=%v", k, v)
+			}
+		}
 	}
 	byID := map[string]map[string]any{}
 	for _, s := range resp.Servers {
