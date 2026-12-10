@@ -27,9 +27,10 @@ default_rate_limit:
   requests_per_second: 10
   burst: 20
 
-# Optional: share rate-limit budgets across replicas via Redis (see
-# "Distributed rate limiting (Redis)" in the README). Without it, each
-# replica enforces its own per-key budget.
+# Optional: share rate-limit budgets and the response cache across
+# replicas via Redis (see "Distributed rate limiting / shared cache
+# (Redis)" in the README). Without it, each replica enforces its own
+# per-key budget and keeps its own cache.
 # redis:
 #   addr: "localhost:6379"
 #   # password: "test-only-not-a-real-password"  # AUTH password; never logged

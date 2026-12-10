@@ -591,7 +591,7 @@ CI (GitHub Actions) runs format, build, vet, and test on every push/PR.
 
 Everything in the sections above is shipped. What's still planned, in rough priority order:
 
-- **Web console**: a browser UI for the gateway — backends, breaker and health state, per-key traffic, cache controls — so operators can see and steer mcpgate without curl and Prometheus. (Next up after v0.3.)
+- **Web console**: a browser UI for the gateway — backends, breaker and health state, per-key traffic, cache controls — so operators can see and steer mcpgate without curl and Prometheus.
 - **Your idea**: if the gateway is missing something for your setup, [open an issue](https://github.com/sunwen1983/mcpgate/issues) — that list drives the roadmap.
 
 ### Shipped
