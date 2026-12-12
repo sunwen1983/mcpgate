@@ -40,6 +40,28 @@ servers themselves.
                                    MCP server        MCP server
 ```
 
+## mcpgate Cloud (hosted)
+
+Don't want to run the gateway yourself? **mcpgate Cloud** is a hosted,
+multi-tenant mcpgate, live at
+[mcpgate-cloud.fly.dev](https://mcpgate-cloud.fly.dev). Sign in with
+GitHub, register your remote (Streamable HTTP) MCP servers, mint your own
+API keys, and point clients at `POST /mcp/{you}/{server}` — the same auth,
+per-key rate limits, circuit breakers, and usage metering as the
+self-hosted gateway, with a dashboard for usage, server health, and
+alerts. Remote servers only: Cloud can't spawn your stdio processes.
+
+The free tier is the only tier right now: 10,000 `tools/call` per user per
+month (`tools/list` doesn't count against it), up to 5 servers and 3 API
+keys per user, 10 requests/second per key. There is no billing and no
+paid plan yet.
+
+Honest status: Cloud is an early M1 running on a single small machine
+with SQLite storage, and tenant data can be lost on a redeploy. Use it to
+try the gateway against your real servers; for production traffic you
+can't afford to lose, self-host (below) — that's still the production
+path. Details in [docs/cloud.md](docs/cloud.md).
+
 ## Try it in 30 seconds
 
 ![mcpgate demo: a 401 without an API key, cache MISS then HIT, a tools/call, rate-limit 429s, and /healthz plus /metrics](docs/demo.gif)
@@ -591,7 +613,7 @@ CI (GitHub Actions) runs format, build, vet, and test on every push/PR.
 
 Everything in the sections above is shipped. What's still planned, in rough priority order:
 
-- **Web console**: a browser UI for the gateway — backends, breaker and health state, per-key traffic, cache controls — so operators can see and steer mcpgate without curl and Prometheus.
+- **Web console for self-hosted**: the Cloud dashboard (usage, server health, alerts) shipped with mcpgate Cloud; a browser UI for the self-hosted gateway — backends, breaker and health state, per-key traffic, cache controls — is still planned, so operators can see and steer mcpgate without curl and Prometheus.
 - **Your idea**: if the gateway is missing something for your setup, [open an issue](https://github.com/sunwen1983/mcpgate/issues) — that list drives the roadmap.
 
 ### Shipped
