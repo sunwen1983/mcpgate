@@ -209,6 +209,17 @@ Logs go to stderr; stdout carries protocol traffic only.
    `GET /admin/status` reports uptime, when the config was last loaded,
    the API key names, and every backend's breaker and health state
    (API key required; key values never appear in the response).
+   `GET /admin/stats` reports per-backend request/cache/latency counters
+   (the same numbers `/metrics` exports) and per-API-key traffic for
+   this process. Operators who would rather not curl can open the
+   **web console** at `GET /admin/console`: one embedded page that
+   takes an API key (kept in the tab's session storage, sent only to
+   this gateway), shows backends with breaker/health badges, request
+   and cache numbers, per-key traffic, and buttons for cache
+   invalidation and config reload. The page shell itself carries no
+   data; every number comes from the authenticated admin endpoints
+   above. In cloud mode the console takes the operator key and shows
+   tenant backends.
 7. **Forward** — the request goes to the backend (stdio child process or
    Streamable HTTP POST). Configured static `headers` are injected into
    HTTP backend requests. Transport failures return `502` and count toward
@@ -613,7 +624,6 @@ CI (GitHub Actions) runs format, build, vet, and test on every push/PR.
 
 Everything in the sections above is shipped. What's still planned, in rough priority order:
 
-- **Web console for self-hosted**: the Cloud dashboard (usage, server health, alerts) shipped with mcpgate Cloud; a browser UI for the self-hosted gateway — backends, breaker and health state, per-key traffic, cache controls — is still planned, so operators can see and steer mcpgate without curl and Prometheus.
 - **Your idea**: if the gateway is missing something for your setup, [open an issue](https://github.com/sunwen1983/mcpgate/issues) — that list drives the roadmap.
 
 ### Shipped
@@ -624,7 +634,8 @@ Everything in the sections above is shipped. What's still planned, in rough prio
 - **Backend health checks / load balancing**: active health checks with fast-fail 503s, and endpoint pools with round-robin, weighted round-robin, and least-connections strategies. (See "Backend health checks" and "Load balancing".)
 - **Distributed rate limiting / shared cache**: a `redis:` block shares one token budget per key and the response cache across replicas. (See "Distributed rate limiting / shared cache (Redis)".)
 - **TLS termination**: a `tls:` block serves HTTPS directly. (See "TLS termination".)
-- **Admin API**: `POST /admin/cache/invalidate[/{backend}]`, `POST /admin/reload` (live config reload, or `SIGHUP`), and `GET /admin/status`. (See "How it works".)
+- **Admin API**: `POST /admin/cache/invalidate[/{backend}]`, `POST /admin/reload` (live config reload, or `SIGHUP`), `GET /admin/status`, and `GET /admin/stats`. (See "How it works".)
+- **Web console for self-hosted**: `GET /admin/console` — backends, breaker and health state, per-key traffic, cache controls, and config reload in the browser, no curl or Prometheus needed. (See "How it works".)
 
 ## Benchmarks
 

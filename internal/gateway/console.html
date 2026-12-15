@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mcpgate console</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; color: #111; line-height: 1.5; }
+  header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #ddd; padding-bottom: 1rem; margin-bottom: 1.5rem; flex-wrap: wrap; gap: 0.5rem; }
+  section { margin-bottom: 2rem; }
+  table { width: 100%; border-collapse: collapse; margin-top: 0.5rem; }
+  th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid #eee; font-size: 0.92rem; }
+  code { background: #f4f4f6; padding: 0.15rem 0.35rem; border-radius: 4px; font-size: 0.88rem; }
+  button { padding: 0.4rem 0.8rem; cursor: pointer; border: 1px solid #ccc; border-radius: 4px; background: #fff; }
+  button.primary { background: #111; color: #fff; border-color: #111; }
+  input { padding: 0.4rem; border: 1px solid #ccc; border-radius: 4px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1rem; }
+  .card { border: 1px solid #ddd; border-radius: 6px; padding: 1rem; }
+  .card .num { font-size: 1.6rem; font-weight: 700; }
+  .muted { color: #555; font-size: 0.85rem; }
+  .badge { display: inline-block; padding: 0.1rem 0.45rem; border-radius: 999px; font-size: 0.8rem; font-weight: 600; }
+  .ok { background: #dcfce7; color: #166534; }
+  .warn { background: #fef3c7; color: #92400e; }
+  .bad { background: #fee2e2; color: #991b1b; }
+  .unknown { background: #e5e7eb; color: #374151; }
+  #flash { background: #fff8e1; border: 1px solid #f0c36d; padding: 0.75rem 1rem; border-radius: 6px; margin: 1rem 0; display: none; }
+  #flash.error { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
+  .row { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
+  footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid #ddd; font-size: 0.85rem; color: #555; }
+</style>
+</head>
+<body>
+<header>
+  <div><strong>mcpgate console</strong> <span class="muted" id="mode"></span></div>
+  <div class="row">
+    <label class="muted"><input type="checkbox" id="autorefresh" checked> auto-refresh 5s</label>
+    <button id="refresh" type="button">Refresh</button>
+    <button id="signout" type="button" hidden>Forget key</button>
+  </div>
+</header>
+
+<div id="flash" role="status"></div>
+
+<section id="login">
+  <h2>Sign in</h2>
+  <p class="muted">Paste an API key (the operator key in cloud mode). It stays in this
+  tab's session storage and is sent only to this gateway's admin endpoints.</p>
+  <form id="login-form" class="row">
+    <input type="password" id="key" placeholder="API key" autocomplete="off" size="36">
+    <button class="primary" type="submit">Connect</button>
+  </form>
+</section>
+
+<main id="app" hidden>
+  <section>
+    <div class="cards" id="cards"></div>
+  </section>
+
+  <section>
+    <h2>Backends</h2>
+    <table>
+      <thead><tr>
+        <th>Backend</th><th>Transport</th><th>Breaker</th><th>Health</th>
+        <th>Requests (ok / errors)</th><th>Cache hit rate</th><th>Avg latency</th><th></th>
+      </tr></thead>
+      <tbody id="backends"></tbody>
+    </table>
+    <p class="row" style="margin-top:0.75rem">
+      <button id="invalidate-all" type="button">Invalidate all caches</button>
+      <button id="reload" type="button">Reload config from file</button>
+    </p>
+  </section>
+
+  <section>
+    <h2>API key traffic <span class="muted">(this process, since start)</span></h2>
+    <table>
+      <thead><tr><th>Key name</th><th>Requests</th><th>Rate-limited</th><th>Last seen</th></tr></thead>
+      <tbody id="keys"></tbody>
+    </table>
+    <p class="muted" id="keys-empty" hidden>No authenticated traffic yet.</p>
+  </section>
+</main>
+
+<footer>
+  Data: <code>GET /admin/status</code> + <code>GET /admin/stats</code> (same counters as
+  <code>/metrics</code>). Actions: <code>POST /admin/cache/invalidate</code>,
+  <code>POST /admin/reload</code>.
+</footer>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let timer = null;
+
+function flash(msg, isError) {
+  const f = $("flash");
+  f.textContent = msg;
+  f.className = isError ? "error" : "";
+  f.style.display = msg ? "block" : "none";
+}
+function key() { return sessionStorage.getItem("mcpgate-key") || ""; }
+
+async function api(path, opts) {
+  const resp = await fetch(path, Object.assign({}, opts, {
+    headers: Object.assign({ "X-API-Key": key() }, (opts && opts.headers) || {}),
+  }));
+  const text = await resp.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch (e) { /* plain-text error */ }
+  if (!resp.ok) {
+    throw new Error((data && data.error) || text.trim() || ("HTTP " + resp.status));
+  }
+  return data;
+}
+
+function el(tag, text, cls) {
+  const n = document.createElement(tag);
+  if (text != null) n.textContent = text;
+  if (cls) n.className = cls;
+  return n;
+}
+function badge(text) {
+  const cls = { closed: "ok", healthy: "ok", "half-open": "warn", open: "bad",
+                unhealthy: "bad", disabled: "unknown" }[text] || "unknown";
+  return el("span", text, "badge " + cls);
+}
+function fmtUptime(s) {
+  if (s < 60) return s + "s";
+  if (s < 3600) return Math.floor(s / 60) + "m " + (s % 60) + "s";
+  if (s < 86400) return Math.floor(s / 3600) + "h " + Math.floor(s % 3600 / 60) + "m";
+  return Math.floor(s / 86400) + "d " + Math.floor(s % 86400 / 3600) + "h";
+}
+
+function render(status, stats) {
+  $("mode").textContent = status.tenants != null
+    ? "· cloud mode · " + status.tenants + " tenants · " + status.tenant_backends + " tenant backends"
+    : "· self-hosted";
+  const statsByName = {};
+  (stats.backends || []).forEach(b => { statsByName[b.name] = b; });
+  let totalReq = 0, totalErr = 0, hits = 0, misses = 0;
+  Object.values(statsByName).forEach(b => {
+    Object.entries(b.requests || {}).forEach(([s, n]) => {
+      totalReq += n;
+      if (s !== "ok") totalErr += n;
+    });
+    hits += b.cache_hits; misses += b.cache_misses;
+  });
+  const cards = [
+    ["Uptime", fmtUptime(status.uptime_seconds)],
+    ["Config loaded", new Date(status.loaded_at).toLocaleString()],
+    ["Requests", String(totalReq)],
+    ["Non-ok requests", String(totalErr)],
+    ["Cache hit rate", hits + misses ? Math.round(100 * hits / (hits + misses)) + "%" : "—"],
+  ];
+  const cardsEl = $("cards");
+  cardsEl.replaceChildren(...cards.map(([label, num]) => {
+    const c = el("div", null, "card");
+    c.append(el("div", num, "num"), el("div", label, "muted"));
+    return c;
+  }));
+
+  const tbody = $("backends");
+  tbody.replaceChildren(...(status.backends || []).map(b => {
+    const s = statsByName[b.name] || { requests: {}, cache_hits: 0, cache_misses: 0, avg_latency_ms: 0, latency_calls: 0 };
+    const ok = s.requests.ok || 0;
+    const errs = Object.entries(s.requests).reduce((a, [k, n]) => a + (k === "ok" ? 0 : n), 0);
+    const cacheTotal = s.cache_hits + s.cache_misses;
+    const tr = document.createElement("tr");
+    const name = el("td"); name.append(el("code", b.name));
+    const breaker = el("td"); breaker.append(badge(b.breaker));
+    const health = el("td"); health.append(badge(b.health));
+    const action = el("td");
+    const btn = el("button", "Invalidate cache");
+    btn.type = "button";
+    btn.onclick = () => act("/admin/cache/invalidate/" + b.name.split("/").map(encodeURIComponent).join("/"),
+      "Cache invalidated for " + b.name);
+    action.append(btn);
+    tr.append(name, el("td", b.transport), breaker, health,
+      el("td", ok + " / " + errs),
+      el("td", cacheTotal ? Math.round(100 * s.cache_hits / cacheTotal) + "% (" + s.cache_hits + "/" + cacheTotal + ")" : "—"),
+      el("td", s.latency_calls ? s.avg_latency_ms.toFixed(1) + " ms" : "—"),
+      action);
+    return tr;
+  }));
+
+  const keys = stats.keys || [];
+  $("keys-empty").hidden = keys.length > 0;
+  $("keys").replaceChildren(...keys.map(k => {
+    const tr = document.createElement("tr");
+    const name = el("td"); name.append(el("code", k.name));
+    tr.append(name, el("td", String(k.requests)), el("td", String(k.rate_limited)),
+      el("td", new Date(k.last_seen).toLocaleString()));
+    return tr;
+  }));
+}
+
+async function refresh() {
+  if (!key()) return;
+  try {
+    const [status, stats] = await Promise.all([api("/admin/status"), api("/admin/stats")]);
+    $("login").hidden = true;
+    $("app").hidden = false;
+    $("signout").hidden = false;
+    flash("");
+    render(status, stats);
+  } catch (e) {
+    flash("Could not load console data: " + e.message, true);
+  }
+}
+
+async function act(path, doneMsg) {
+  try {
+    const data = await api(path, { method: "POST" });
+    flash(doneMsg + (data && data.requires_restart && data.requires_restart.length
+      ? " — restart required for: " + data.requires_restart.join(", ") : ""));
+    refresh();
+  } catch (e) {
+    flash("Failed: " + e.message, true);
+  }
+}
+
+$("login-form").addEventListener("submit", ev => {
+  ev.preventDefault();
+  sessionStorage.setItem("mcpgate-key", $("key").value.trim());
+  $("key").value = "";
+  refresh();
+});
+$("signout").addEventListener("click", () => {
+  sessionStorage.removeItem("mcpgate-key");
+  $("app").hidden = true;
+  $("login").hidden = false;
+  $("signout").hidden = true;
+  flash("");
+});
+$("refresh").addEventListener("click", refresh);
+$("invalidate-all").addEventListener("click", () =>
+  act("/admin/cache/invalidate", "All caches invalidated"));
+$("reload").addEventListener("click", () =>
+  act("/admin/reload", "Config reloaded"));
+$("autorefresh").addEventListener("change", ev => {
+  clearInterval(timer);
+  if (ev.target.checked) timer = setInterval(refresh, 5000);
+});
+if ($("autorefresh").checked) timer = setInterval(refresh, 5000);
+refresh();
+</script>
+</body>
+</html>
