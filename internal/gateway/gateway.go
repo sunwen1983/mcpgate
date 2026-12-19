@@ -35,11 +35,8 @@
 // can serve) and admin endpoints: POST
 // /admin/cache/invalidate[/{backend}] clears backend response caches on
 // demand, POST /admin/reload re-reads the config file and applies the
-// reloadable parts live, GET /admin/status reports runtime state, and
-// GET /admin/stats reports per-backend and per-key traffic counters —
-// all API-key authenticated. GET /admin/console serves the embedded
-// web console page (no data in the shell; it calls the admin endpoints
-// with a key the operator pastes in).
+// reloadable parts live, and GET /admin/status reports runtime state —
+// all three API-key authenticated.
 //
 // In cloud (tenant) mode, built by NewCloud and enabled with the
 // -cloud flag, the gateway serves many users from a SQLite store
@@ -139,9 +136,6 @@ type Gateway struct {
 	oauth      *auth.Introspector
 	limiters   map[string]rateLimiter // key name -> limiter
 	limitersMu sync.Mutex
-	// keyTraffic tallies authenticated requests per API key name for
-	// the web console (/admin/stats); names only, never key values.
-	keyTraffic *keyTrafficTracker
 	// toolsChangedMu guards onToolsChanged.
 	toolsChangedMu sync.Mutex
 	// onToolsChanged, when set, is called after a config reload that
@@ -207,7 +201,6 @@ func newGateway(cfg *config.Config, logger *slog.Logger, configPath string, fact
 		loadedAt:   nowFn(),
 		auth:       auth.New(cfg.APIKeys, nil, nil),
 		limiters:   map[string]rateLimiter{},
-		keyTraffic: newKeyTrafficTracker(),
 		backends:   map[string]*backendState{},
 		logger:     logger,
 		now:        nowFn,
@@ -293,8 +286,6 @@ func newGateway(cfg *config.Config, logger *slog.Logger, configPath string, fact
 	mux.HandleFunc("/admin/cache/invalidate/", g.handleCacheInvalidate)
 	mux.HandleFunc("/admin/reload", g.handleReload)
 	mux.HandleFunc("/admin/status", g.handleAdminStatus)
-	mux.HandleFunc("/admin/stats", g.handleAdminStats)
-	mux.HandleFunc("/admin/console", g.handleConsole)
 	if cs != nil {
 		// D6: in cs mode /admin/* and /metrics accept only the
 		// operator key; tenant keys get 401. /healthz and /readyz
@@ -1139,14 +1130,12 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 
 	// 2. Rate limit.
 	if !g.limiterFor(cfg, apiKey).Allow(apiKey.Name) {
-		g.keyTraffic.record(apiKey.Name, true, g.now())
 		metrics.RateLimitRejections.WithLabelValues(apiKey.Name).Inc()
 		g.recordKeyRejection(usageKeyID, usageUserID, keyRejectionRateLimited)
 		log.Info("request rejected", "reason", "rate_limited")
 		writeRPCError(w, http.StatusTooManyRequests, nil, -32002, "rate limit exceeded")
 		return
 	}
-	g.keyTraffic.record(apiKey.Name, false, g.now())
 
 	// 3. Backend lookup.
 	if !backendOK {

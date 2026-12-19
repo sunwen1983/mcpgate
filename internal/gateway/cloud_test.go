@@ -472,14 +472,6 @@ func TestCloudOperatorOnlyAdmin(t *testing.T) {
 	if status, _ := f.get(t, "/admin/status", operator); status != http.StatusOK {
 		t.Errorf("GET /admin/status with the operator key = %d, want 200", status)
 	}
-	if status, _ := f.get(t, "/admin/stats", tenant); status != http.StatusUnauthorized {
-		t.Errorf("GET /admin/stats with a tenant key = %d, want 401", status)
-	}
-	if status, body := f.get(t, "/admin/stats", operator); status != http.StatusOK {
-		t.Errorf("GET /admin/stats with the operator key = %d, want 200", status)
-	} else if strings.Contains(string(body), keyA) {
-		t.Error("/admin/stats leaks the tenant key value")
-	}
 	if status, _ := f.get(t, "/metrics", tenant); status != http.StatusUnauthorized {
 		t.Errorf("GET /metrics with a tenant key = %d, want 401", status)
 	}
