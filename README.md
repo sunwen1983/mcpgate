@@ -590,6 +590,7 @@ no effect in stdio mode.
 |---|---|---|
 | `mcpgate_requests_total` | backend, method, status | Requests by outcome (`ok`, `rpc_error`, `backend_error`, `rejected`) |
 | `mcpgate_request_duration_seconds` | backend | Backend call latency histogram |
+| `mcpgate_tool_call_duration_seconds` | backend, tool | `tools/call` latency histogram per tool (distinct tools per backend capped at 256; overflow folds into `tool="_other"`) |
 | `mcpgate_cache_hits_total` / `mcpgate_cache_misses_total` | backend, method | Cache behavior |
 | `mcpgate_cache_errors_total` | — | Redis-backed cache operations that errored and failed open |
 | `mcpgate_backend_errors_total` | backend | Transport failures |

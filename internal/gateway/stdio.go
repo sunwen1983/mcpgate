@@ -400,7 +400,7 @@ func (s *stdioSession) callTool(ctx context.Context, log *slog.Logger, req *back
 	start := time.Now()
 	resp, err := snap.backend.Call(ctx, req)
 	elapsed := time.Since(start)
-	metrics.RequestDuration.WithLabelValues(owner).Observe(elapsed.Seconds())
+	observeCallLatency(owner, req, elapsed)
 	if err != nil {
 		metrics.BackendErrors.WithLabelValues(owner).Inc()
 		metrics.RequestsTotal.WithLabelValues(owner, req.Method, "backend_error").Inc()

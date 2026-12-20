@@ -959,8 +959,10 @@ func TestHealthAndMetrics(t *testing.T) {
 		t.Errorf("healthz = %d %s, want 200 ok", resp.StatusCode, health)
 	}
 
-	// Generate one request so metrics are non-empty.
+	// Generate requests so metrics are non-empty, including a
+	// tools/call for the per-tool latency breakdown.
 	_, _, _ = post(t, srv, "/mcp/fake", "key-alice", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	_, _, _ = post(t, srv, "/mcp/fake", "key-alice", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{}}}`)
 	resp, err = http.Get(srv.URL + "/metrics")
 	if err != nil {
 		t.Fatal(err)
@@ -970,7 +972,7 @@ func TestHealthAndMetrics(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("metrics status = %d", resp.StatusCode)
 	}
-	for _, want := range []string{"mcpgate_requests_total", "mcpgate_cache_hits_total", "mcpgate_breaker_state"} {
+	for _, want := range []string{"mcpgate_requests_total", "mcpgate_cache_hits_total", "mcpgate_breaker_state", `mcpgate_tool_call_duration_seconds_count{backend="fake",tool="echo"}`} {
 		if !bytes.Contains(metricsBody, []byte(want)) {
 			t.Errorf("metrics missing %s", want)
 		}

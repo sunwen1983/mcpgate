@@ -4,6 +4,10 @@
 //   - mcpgate_requests_total{backend,method,status} — requests by outcome
 //     (status: ok, rpc_error, backend_error, rejected)
 //   - mcpgate_request_duration_seconds{backend} — backend call latency
+//   - mcpgate_tool_call_duration_seconds{backend,tool} — tools/call
+//     latency per tool; tool names are client-supplied, so distinct
+//     tools per backend are capped (see ObserveToolCall) and overflow
+//     folds into tool="_other"
 //   - mcpgate_cache_hits_total{backend,method} / mcpgate_cache_misses_total
 //   - mcpgate_cache_errors_total — Redis-backed cache errors
 //     (each failed operation fails open: miss on read, dropped write)
@@ -41,6 +45,8 @@
 package metrics
 
 import (
+	"sync"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
@@ -56,6 +62,15 @@ var (
 		Help:    "Backend call latency in seconds.",
 		Buckets: []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
 	}, []string{"backend"})
+
+	// ToolCallDuration breaks tools/call latency down per tool.
+	// Record through ObserveToolCall, never directly: the tool label
+	// is client-supplied and needs the cardinality cap.
+	ToolCallDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "mcpgate_tool_call_duration_seconds",
+		Help:    "tools/call latency in seconds by backend and tool. Tools past the per-backend cap fold into tool=\"_other\".",
+		Buckets: []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
+	}, []string{"backend", "tool"})
 
 	CacheHits = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "mcpgate_cache_hits_total",
@@ -164,3 +179,39 @@ var (
 		Help: "Tenant registry refresh attempts by trigger (poke, poll, startup) and outcome (ok, error).",
 	}, []string{"trigger", "result"})
 )
+
+// maxToolSeries caps distinct tool label values per backend in
+// ToolCallDuration. Real backends expose far fewer tools than this;
+// the cap exists because tool names arrive from clients, and an
+// uncapped label would let a client mint unbounded series.
+const maxToolSeries = 256
+
+var (
+	toolSeriesMu sync.Mutex
+	toolSeries   = map[string]map[string]struct{}{}
+)
+
+// ObserveToolCall records one tools/call latency sample. The first
+// maxToolSeries distinct tools per backend get their own series;
+// later tools fold into tool="_other". An empty tool name records
+// nothing.
+func ObserveToolCall(backend, tool string, seconds float64) {
+	if tool == "" {
+		return
+	}
+	toolSeriesMu.Lock()
+	seen := toolSeries[backend]
+	if seen == nil {
+		seen = map[string]struct{}{}
+		toolSeries[backend] = seen
+	}
+	if _, ok := seen[tool]; !ok {
+		if len(seen) >= maxToolSeries {
+			tool = "_other"
+		} else {
+			seen[tool] = struct{}{}
+		}
+	}
+	toolSeriesMu.Unlock()
+	ToolCallDuration.WithLabelValues(backend, tool).Observe(seconds)
+}

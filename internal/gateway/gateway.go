@@ -1333,7 +1333,7 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	resp, err := snap.backend.Call(r.Context(), req)
 	elapsed := time.Since(start)
-	metrics.RequestDuration.WithLabelValues(backendName).Observe(elapsed.Seconds())
+	observeCallLatency(backendName, req, elapsed)
 	if err != nil {
 		metrics.BackendErrors.WithLabelValues(backendName).Inc()
 		metrics.RequestsTotal.WithLabelValues(backendName, req.Method, "backend_error").Inc()
@@ -1651,7 +1651,7 @@ func (g *Gateway) serveStream(w http.ResponseWriter, r *http.Request, log *slog.
 		// response, not a transport failure, so it still counts
 		// as a breaker success.
 		elapsed := time.Since(start)
-		metrics.RequestDuration.WithLabelValues(backendName).Observe(elapsed.Seconds())
+		observeCallLatency(backendName, req, elapsed)
 		snap.breaker.RecordSuccess()
 		metrics.BreakerState.WithLabelValues(backendName).Set(float64(breakerStateValue(snap.breaker.State())))
 		g.syncTenantBreakerMetrics()
@@ -1709,6 +1709,16 @@ func (g *Gateway) forwardNotification(ctx context.Context, log *slog.Logger, sna
 type cachedPayload struct {
 	Result map[string]any `json:"result,omitempty"`
 	Error  *backend.Error `json:"error,omitempty"`
+}
+
+// observeCallLatency records backend call latency, plus the
+// per-tool breakdown for tools/call.
+func observeCallLatency(backendName string, req *backend.Request, elapsed time.Duration) {
+	metrics.RequestDuration.WithLabelValues(backendName).Observe(elapsed.Seconds())
+	if req.Method == "tools/call" {
+		name, _ := req.Params["name"].(string)
+		metrics.ObserveToolCall(backendName, name, elapsed.Seconds())
+	}
 }
 
 // breakerStateValue maps a breaker state to its Prometheus gauge value.
