@@ -591,6 +591,7 @@ no effect in stdio mode.
 | `mcpgate_requests_total` | backend, method, status | Requests by outcome (`ok`, `rpc_error`, `backend_error`, `rejected`) |
 | `mcpgate_request_duration_seconds` | backend | Backend call latency histogram |
 | `mcpgate_tool_call_duration_seconds` | backend, tool | `tools/call` latency histogram per tool (distinct tools per backend capped at 256; overflow folds into `tool="_other"`) |
+| `mcpgate_handshake_duration_seconds` | backend, phase, outcome | `initialize` / `tools/list` handshake latency histogram (phase: `initialize`, `tools_list`; outcome: `ok`, `error`, `cache_hit` — cache hits kept separate so they don't pollute the backend cold-start distribution) |
 | `mcpgate_cache_hits_total` / `mcpgate_cache_misses_total` | backend, method | Cache behavior |
 | `mcpgate_cache_errors_total` | — | Redis-backed cache operations that errored and failed open |
 | `mcpgate_backend_errors_total` | backend | Transport failures |
@@ -636,6 +637,7 @@ Everything in the sections above is shipped. What's still planned, in rough prio
 - **Distributed rate limiting / shared cache**: a `redis:` block shares one token budget per key and the response cache across replicas. (See "Distributed rate limiting / shared cache (Redis)".)
 - **TLS termination**: a `tls:` block serves HTTPS directly. (See "TLS termination".)
 - **Admin API**: `POST /admin/cache/invalidate[/{backend}]`, `POST /admin/reload` (live config reload, or `SIGHUP`), `GET /admin/status`, and `GET /admin/stats`. (See "How it works".)
+- **Handshake timing**: `initialize` / `tools/list` latency per backend (`mcpgate_handshake_duration_seconds`), so a slow backend cold start is visible before clients silently proceed with no tools. stdio `tools/list` aggregation also logs total time and the slowest backend.
 - **Web console for self-hosted**: `GET /admin/console` — backends, breaker and health state, per-key traffic, cache controls, and config reload in the browser, no curl or Prometheus needed. (See "How it works".)
 
 ## Benchmarks

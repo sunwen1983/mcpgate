@@ -1319,6 +1319,9 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 				// Only the request's session is known on a hit: the
 				// cache stores the payload, never a session ID.
 				relaySessionID(w, sticky, "", sessionID)
+				if phase := metrics.HandshakePhase(req.Method); phase != "" {
+					metrics.ObserveHandshake(backendName, phase, "cache_hit", time.Since(reqStart).Seconds())
+				}
 				g.recordOutcome(snap.tracker, usageUserID, usageServerID, usageKeyID, req.Method, payload.Error != nil, http.StatusOK, time.Since(reqStart))
 				writeResponse(w, encoded, sse, "HIT")
 				return
@@ -1333,7 +1336,7 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	resp, err := snap.backend.Call(r.Context(), req)
 	elapsed := time.Since(start)
-	observeCallLatency(backendName, req, elapsed)
+	observeCallLatency(backendName, req, elapsed, err != nil)
 	if err != nil {
 		metrics.BackendErrors.WithLabelValues(backendName).Inc()
 		metrics.RequestsTotal.WithLabelValues(backendName, req.Method, "backend_error").Inc()
@@ -1651,7 +1654,7 @@ func (g *Gateway) serveStream(w http.ResponseWriter, r *http.Request, log *slog.
 		// response, not a transport failure, so it still counts
 		// as a breaker success.
 		elapsed := time.Since(start)
-		observeCallLatency(backendName, req, elapsed)
+		observeCallLatency(backendName, req, elapsed, false)
 		snap.breaker.RecordSuccess()
 		metrics.BreakerState.WithLabelValues(backendName).Set(float64(breakerStateValue(snap.breaker.State())))
 		g.syncTenantBreakerMetrics()
@@ -1712,12 +1715,20 @@ type cachedPayload struct {
 }
 
 // observeCallLatency records backend call latency, plus the
-// per-tool breakdown for tools/call.
-func observeCallLatency(backendName string, req *backend.Request, elapsed time.Duration) {
+// per-tool breakdown for tools/call and the handshake breakdown
+// for initialize / tools/list.
+func observeCallLatency(backendName string, req *backend.Request, elapsed time.Duration, failed bool) {
 	metrics.RequestDuration.WithLabelValues(backendName).Observe(elapsed.Seconds())
 	if req.Method == "tools/call" {
 		name, _ := req.Params["name"].(string)
 		metrics.ObserveToolCall(backendName, name, elapsed.Seconds())
+	}
+	if phase := metrics.HandshakePhase(req.Method); phase != "" {
+		outcome := "ok"
+		if failed {
+			outcome = "error"
+		}
+		metrics.ObserveHandshake(backendName, phase, outcome, elapsed.Seconds())
 	}
 }
 

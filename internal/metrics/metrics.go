@@ -8,6 +8,10 @@
 //     latency per tool; tool names are client-supplied, so distinct
 //     tools per backend are capped (see ObserveToolCall) and overflow
 //     folds into tool="_other"
+//   - mcpgate_handshake_duration_seconds{backend,phase,outcome} —
+//     initialize / tools/list latency (phase: initialize, tools_list;
+//     outcome: ok, error, cache_hit). Cache hits are separate so
+//     they do not pollute the backend cold-start distribution
 //   - mcpgate_cache_hits_total{backend,method} / mcpgate_cache_misses_total
 //   - mcpgate_cache_errors_total — Redis-backed cache errors
 //     (each failed operation fails open: miss on read, dropped write)
@@ -71,6 +75,17 @@ var (
 		Help:    "tools/call latency in seconds by backend and tool. Tools past the per-backend cap fold into tool=\"_other\".",
 		Buckets: []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
 	}, []string{"backend", "tool"})
+
+	// HandshakeDuration times the initialize / tools/list phases
+	// per backend. Clients that do not wait for MCP servers (e.g.
+	// Codex) silently proceed with no tools when the handshake is
+	// slow, so this latency needs its own series instead of hiding
+	// inside the all-methods request histogram.
+	HandshakeDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "mcpgate_handshake_duration_seconds",
+		Help:    "initialize/tools/list handshake latency in seconds by backend, phase (initialize, tools_list) and outcome (ok, error, cache_hit).",
+		Buckets: []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
+	}, []string{"backend", "phase", "outcome"})
 
 	CacheHits = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "mcpgate_cache_hits_total",
@@ -214,4 +229,25 @@ func ObserveToolCall(backend, tool string, seconds float64) {
 	}
 	toolSeriesMu.Unlock()
 	ToolCallDuration.WithLabelValues(backend, tool).Observe(seconds)
+}
+
+// ObserveHandshake records one initialize / tools/list latency
+// sample. Phase and outcome are gateway-controlled values
+// (initialize|tools_list, ok|error|cache_hit), so no cardinality
+// cap is needed.
+func ObserveHandshake(backend, phase, outcome string, seconds float64) {
+	HandshakeDuration.WithLabelValues(backend, phase, outcome).Observe(seconds)
+}
+
+// HandshakePhase maps a JSON-RPC method to its handshake phase, or
+// "" for methods that are not part of the handshake.
+func HandshakePhase(method string) string {
+	switch method {
+	case "initialize":
+		return "initialize"
+	case "tools/list":
+		return "tools_list"
+	default:
+		return ""
+	}
 }

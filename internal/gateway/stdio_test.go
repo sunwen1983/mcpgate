@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sunwen1983/mcpgate/internal/backend"
 	"github.com/sunwen1983/mcpgate/internal/config"
 	"github.com/sunwen1983/mcpgate/internal/gateway"
@@ -601,5 +602,63 @@ func TestStdioSchemaRewrite(t *testing.T) {
 	}
 	if _, ok := gotArgs["first"]; ok {
 		t.Errorf("backend arguments still contain client name first: %v", gotArgs)
+	}
+}
+
+// handshakeSamples returns sample counts of
+// mcpgate_handshake_duration_seconds for one backend, keyed
+// "phase/outcome".
+func handshakeSamples(t *testing.T, backendName string) map[string]uint64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]uint64{}
+	for _, fam := range families {
+		if fam.GetName() != "mcpgate_handshake_duration_seconds" {
+			continue
+		}
+		for _, m := range fam.Metric {
+			labels := map[string]string{}
+			for _, l := range m.Label {
+				labels[l.GetName()] = l.GetValue()
+			}
+			if labels["backend"] == backendName {
+				out[labels["phase"]+"/"+labels["outcome"]] = m.Histogram.GetSampleCount()
+			}
+		}
+	}
+	return out
+}
+
+// Handshake timing: a stdio tools/list must record a
+// mcpgate_handshake_duration_seconds sample (phase=tools_list) so a
+// slow backend cold start is visible instead of hiding inside the
+// first list. A second list served from cache records
+// outcome=cache_hit, keeping cache speed out of the backend
+// distribution.
+func TestStdioToolsListRecordsHandshakeTiming(t *testing.T) {
+	slow := &fakeBackend{resp: func(req *backend.Request) *backend.Response {
+		time.Sleep(20 * time.Millisecond)
+		return &backend.Response{JSONRPC: "2.0", ID: req.ID,
+			Result: map[string]any{"tools": []any{map[string]any{"name": "echo"}}}}
+	}}
+	g := gateway.NewTestGateway(t, stdioConfig("handshake-slow"),
+		func(c config.Backend) (backend.Backend, error) { return slow, nil })
+
+	input := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` + "\n" +
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}` + "\n"
+	resps := runStdio(t, g, input)
+	if len(resps) != 2 || resps[0].Error != nil || resps[1].Error != nil {
+		t.Fatalf("responses: %+v", resps)
+	}
+
+	got := handshakeSamples(t, "handshake-slow")
+	if got["tools_list/ok"] != 1 {
+		t.Errorf("handshake tools_list/ok samples = %d, want 1 (all: %v)", got["tools_list/ok"], got)
+	}
+	if got["tools_list/cache_hit"] != 1 {
+		t.Errorf("handshake tools_list/cache_hit samples = %d, want 1 (all: %v)", got["tools_list/cache_hit"], got)
 	}
 }

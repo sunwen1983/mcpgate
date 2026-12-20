@@ -191,13 +191,19 @@ func (s *stdioSession) aggregateTools(ctx context.Context, log *slog.Logger, req
 	s.toolOwner = map[string]string{}
 	failures := 0
 	names := g.backendNames()
+	aggStart := time.Now()
+	slowest, slowestElapsed := "", time.Duration(0)
 	for _, name := range names {
 		snap, ok := g.snapshotBackend(name)
 		if !ok {
 			failures++
 			continue
 		}
+		fetchStart := time.Now()
 		tools, err := s.fetchTools(ctx, log, snap, name, req.Params)
+		if d := time.Since(fetchStart); d > slowestElapsed {
+			slowest, slowestElapsed = name, d
+		}
 		if err != nil {
 			failures++
 			log.Info("tools/list skipped backend", "backend", name, "error", err)
@@ -218,6 +224,13 @@ func (s *stdioSession) aggregateTools(ctx context.Context, log *slog.Logger, req
 			merged = append(merged, tool)
 		}
 	}
+	// Aggregation is sequential, so the total is what the client
+	// actually waited for its tools; name the slowest backend so a
+	// cold start is attributable from logs alone.
+	log.Info("tools/list aggregated",
+		"backends", len(names), "failures", failures,
+		"total_ms", time.Since(aggStart).Milliseconds(),
+		"slowest_backend", slowest, "slowest_ms", slowestElapsed.Milliseconds())
 	if len(names) > 0 && failures == len(names) {
 		return nil, &backend.Response{JSONRPC: "2.0",
 			Error: &backend.Error{Code: jsonRPCErrorCodeBackendFailure,
@@ -241,6 +254,7 @@ func internalListRequest(params map[string]any) *backend.Request {
 // skip the backend.
 func (s *stdioSession) fetchTools(ctx context.Context, log *slog.Logger, snap backendSnapshot, name string, params map[string]any) ([]any, error) {
 	g := s.g
+	fetchStart := time.Now()
 	if err := snap.breaker.Allow(); err != nil {
 		return nil, err
 	}
@@ -259,22 +273,28 @@ func (s *stdioSession) fetchTools(ctx context.Context, log *slog.Logger, snap ba
 				// nothing about the backend: free the slot (see
 				// Breaker.ReleaseProbe) so a half-open breaker is not wedged.
 				snap.breaker.ReleaseProbe()
+				metrics.ObserveHandshake(name, "tools_list", "cache_hit", time.Since(fetchStart).Seconds())
 				return toolsOf(resp), nil
 			}
 			// Corrupt or errored entry: fall through to the backend.
 		}
 		metrics.CacheMisses.WithLabelValues(name, "tools/list").Inc()
 	}
+	callStart := time.Now()
 	resp, err := snap.backend.Call(ctx, listReq)
+	elapsed := time.Since(callStart)
 	if err != nil {
+		metrics.ObserveHandshake(name, "tools_list", "error", elapsed.Seconds())
 		snap.breaker.RecordFailure()
 		metrics.BackendErrors.WithLabelValues(name).Inc()
 		return nil, err
 	}
 	snap.breaker.RecordSuccess()
 	if resp.Error != nil {
+		metrics.ObserveHandshake(name, "tools_list", "error", elapsed.Seconds())
 		return nil, resp.Error
 	}
+	metrics.ObserveHandshake(name, "tools_list", "ok", elapsed.Seconds())
 	if resp.Result == nil {
 		return []any{}, nil
 	}
@@ -400,7 +420,7 @@ func (s *stdioSession) callTool(ctx context.Context, log *slog.Logger, req *back
 	start := time.Now()
 	resp, err := snap.backend.Call(ctx, req)
 	elapsed := time.Since(start)
-	observeCallLatency(owner, req, elapsed)
+	observeCallLatency(owner, req, elapsed, err != nil)
 	if err != nil {
 		metrics.BackendErrors.WithLabelValues(owner).Inc()
 		metrics.RequestsTotal.WithLabelValues(owner, req.Method, "backend_error").Inc()
