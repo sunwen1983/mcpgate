@@ -17,6 +17,8 @@ servers and adds auth, per-key rate limits, response caching, circuit
 breakers, structured logs, and Prometheus metrics — without touching the
 servers themselves.
 
+Model-agnostic by design: mcpgate sits between any MCP client and your servers — swap the model or client behind it without touching your gateway, auth, or metrics.
+
 > **Fast:** ~80µs overhead per `tools/call` in-process; ~4,000 QPS live against a mock backend at 10-way concurrency with zero errors. Method, environment, and full numbers in [BENCHMARKS.md](BENCHMARKS.md).
 
 > **No server to try it with?** Build one in your browser in 10 seconds with [MCP Playground](https://sunwen1983.github.io/mcplayground/) ([repo](https://github.com/sunwen1983/mcplayground)) — describe a tool, try it live, then run it behind mcpgate.
