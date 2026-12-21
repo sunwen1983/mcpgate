@@ -416,7 +416,7 @@ func TestDashboardAPIKeysTableUsageColumnsAndNoWrongTenant(t *testing.T) {
 		t.Fatalf("API keys table missing tbody")
 	}
 	tbody := tableHTML[tbodyStart:tbodyEnd]
-	if gotRows := strings.Count(tbody, "<tr>"); gotRows != 2 {
+	if gotRows := strings.Count(tbody, "<tr "); gotRows != 2 {
 		t.Fatalf("API keys tbody row count = %d, want 2\n%s", gotRows, tbody)
 	}
 	for _, want := range []string{
@@ -437,5 +437,46 @@ func TestDashboardAPIKeysTableUsageColumnsAndNoWrongTenant(t *testing.T) {
 		if !strings.Contains(tbody, want) {
 			t.Errorf("API keys table missing %q\n%s", want, tbody)
 		}
+	}
+}
+
+// Regression (D18 acceptance, Dec 18 2026): creating a key showed the
+// shown-once flash but the keys table did not update until a manual
+// refresh — createKey/rollKey never reloaded (a reload would lose the
+// one-time key) and never touched the table. They must update the
+// table in place: append the new row, mark a rolled-from row revoked,
+// and handle the zero-keys empty state.
+func TestDashboardCreateAndRollKeyUpdateTableInPlace(t *testing.T) {
+	f := newTestFixture(t, true)
+	u, cookie := f.createSessionCookie(t, 8602, "key-update-user")
+	_, key, err := f.store.CreateAPIKey(context.Background(), u.ID, "first-key")
+	if err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+	rr := doReq(f.srv, http.MethodGet, "/dashboard", "", cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard status = %d, want 200", rr.Code)
+	}
+	html := rr.Body.String()
+	for _, want := range []string{
+		`data-key-id="` + key.ID + `"`,
+		`id="api-keys-count"`,
+		"function appendKeyRow(data)",
+		"appendKeyRow(data);",
+		"markKeyRevoked(data.revoked_key_id);",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("dashboard HTML missing %q (create/roll must update the keys table without a reload)", want)
+		}
+	}
+
+	// Zero-keys state must carry the hook appendKeyRow replaces with a table.
+	_, cookie2 := f.createSessionCookie(t, 8603, "no-keys-user")
+	rr = doReq(f.srv, http.MethodGet, "/dashboard", "", cookie2)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard (no keys) status = %d, want 200", rr.Code)
+	}
+	if !strings.Contains(rr.Body.String(), `id="no-api-keys"`) {
+		t.Error(`zero-keys dashboard missing id="no-api-keys" empty-state hook`)
 	}
 }

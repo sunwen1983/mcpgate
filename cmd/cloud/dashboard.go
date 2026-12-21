@@ -208,7 +208,7 @@ var (
 </section>
 
 <section>
-  <h2>API Keys ({{len .UsageKeys}} / {{.MaxKeys}})</h2>
+  <h2>API Keys (<span id="api-keys-count">{{len .UsageKeys}}</span> / {{.MaxKeys}})</h2>
   <p>Full key values are shown once at creation or rotation and never stored in plaintext.</p>
   {{if .UsageKeys}}
   <table id="api-keys-table">
@@ -226,7 +226,7 @@ var (
     </thead>
     <tbody>
     {{range .UsageKeys}}
-      <tr>
+      <tr data-key-id="{{.ID}}">
         <td>{{.Name}}</td>
         <td><code>{{.KeyPrefix}}...</code></td>
         <td>{{if .Revoked}}Revoked{{else}}Active{{end}}</td>
@@ -245,7 +245,7 @@ var (
     </tbody>
   </table>
   {{else}}
-  <p>No API keys yet.</p>
+  <p id="no-api-keys">No API keys yet.</p>
   {{end}}
   <form class="form-row" onsubmit="createKey(event)">
     <input name="name" placeholder="key name (e.g. claude-desktop)">
@@ -331,17 +331,68 @@ async function deleteServer(id) {
   var data = await apiCall('DELETE', '/api/v1/servers/' + encodeURIComponent(id));
   if (data) location.reload();
 }
+// Create/roll cannot location.reload() like the other actions: the
+// reload would wipe the shown-once key from the flash. Update the
+// keys table in place instead so the new key is visible immediately
+// (D18 acceptance: the list needed a manual refresh to show it).
+function appendKeyRow(data) {
+  var table = document.getElementById('api-keys-table');
+  if (!table) {
+    table = document.createElement('table');
+    table.id = 'api-keys-table';
+    var head = table.createTHead().insertRow();
+    ['Name', 'Prefix', 'Status', 'Today Calls', 'Month Calls', 'Rate Limited', 'Last Used', 'Actions'].forEach(function(h) {
+      var th = document.createElement('th');
+      th.textContent = h;
+      head.appendChild(th);
+    });
+    table.createTBody();
+    var empty = document.getElementById('no-api-keys');
+    if (empty) empty.replaceWith(table);
+  }
+  var row = table.tBodies[0].insertRow();
+  row.setAttribute('data-key-id', data.id);
+  var cells = [data.name, null, 'Active', '0', '0', '0', 'never', null];
+  cells.forEach(function(text) {
+    var td = row.insertCell();
+    if (text !== null) td.textContent = text;
+  });
+  var code = document.createElement('code');
+  code.textContent = data.key_prefix + '...';
+  row.cells[1].appendChild(code);
+  [['Roll', rollKey], ['Revoke', revokeKey]].forEach(function(pair) {
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = pair[0];
+    btn.addEventListener('click', function() { pair[1](data.id); });
+    row.cells[7].appendChild(btn);
+    row.cells[7].appendChild(document.createTextNode(' '));
+  });
+  var count = document.getElementById('api-keys-count');
+  if (count) count.textContent = String(parseInt(count.textContent, 10) + 1);
+}
+function markKeyRevoked(id) {
+  if (!id) return;
+  var row = document.querySelector('tr[data-key-id="' + id + '"]');
+  if (!row) return;
+  row.cells[2].textContent = 'Revoked';
+  row.cells[7].textContent = '';
+}
 async function createKey(e) {
   e.preventDefault();
   var fd = new FormData(e.target);
   var data = await apiCall('POST', '/api/v1/keys', { name: fd.get('name') });
   if (data && data.key) {
+    appendKeyRow(data);
     showFlash('New API key (shown once — copy now): ' + data.key);
+    e.target.reset();
   }
 }
 async function rollKey(id) {
   var data = await apiCall('POST', '/api/v1/keys/' + encodeURIComponent(id) + '/roll');
   if (data && data.key) {
+    markKeyRevoked(data.revoked_key_id);
+    appendKeyRow(data);
     showFlash('Rolled API key (old key revoked; copy new key now): ' + data.key);
   }
 }
