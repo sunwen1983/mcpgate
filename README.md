@@ -574,6 +574,45 @@ of at first serve. Only the client-facing listener is affected —
 backends are reached exactly as configured, and the `tls:` block has
 no effect in stdio mode.
 
+### Contract verification (ProofGate)
+
+Auth and rate limits decide *who* may call a tool and *how often*.
+They say nothing about whether a specific call's arguments — or the
+result it comes back with — are acceptable. For that layer, put
+[ProofGate](https://github.com/sunwen1983/proofgate) between mcpgate
+and the real server: it checks every `tools/call` against a
+`requires`/`ensures` contract file, blocks violations before they
+reach the server, and stamps passing calls with a receipt
+(`result._meta.proofgate`, status `verified` — verified against the
+contract, not formally proven).
+
+No mcpgate code or config schema is involved: a ProofGate-wrapped
+server is just a stdio backend whose command is `proofgate stdio`:
+
+```yaml
+backends:
+  - name: "guarded"
+    transport: "stdio"
+    command: ["proofgate", "stdio", "--contracts", "contracts.yaml",
+              "--", "./my-mcp-server"]
+    timeout: 10s
+```
+
+Clients keep talking to mcpgate (`POST /mcp/guarded`, API key, rate
+limits, breaker, metrics all unchanged); a contract violation comes
+back as a JSON-RPC error (`-32001`) naming the failed predicate, and
+the real server never sees the call. For an HTTP MCP server, run
+`proofgate serve --contracts contracts.yaml --upstream <server-url>`
+instead and point an `http` backend at ProofGate's `/mcp` endpoint.
+[`examples/proofgate-contracts.yaml`](examples/proofgate-contracts.yaml)
+is a runnable starting contract for the bundled echo backend's `add`
+tool.
+
+One caveat: do not list contract-guarded tools in
+`cache.cacheable_tools`. The response cache is checked before
+forwarding, so a cache hit would replay an earlier verified response
+without ProofGate checking the new call at all.
+
 ## Observability
 
 - `GET /healthz` → `{"status":"ok"}` (liveness).

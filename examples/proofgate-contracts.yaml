@@ -1,0 +1,27 @@
+# Example ProofGate contract for the bundled echo backend, used by the
+# "Contract verification (ProofGate)" section of the README.
+#
+# Run it behind mcpgate as a stdio backend:
+#   command: ["proofgate", "stdio", "--contracts",
+#             "examples/proofgate-contracts.yaml", "--", "./echo-backend"]
+#
+# Only `add` may be called, with both arguments in [0, 100]; every
+# other tool (including `echo`) is denied. Validate edits with:
+#   proofgate check examples/proofgate-contracts.yaml
+version: "1"
+default_action: deny
+
+tools:
+  add:
+    description: "Add two bounded numbers"
+    requires:
+      - name: a_bounds
+        kind: bounds
+        field: args.a
+        min: 0
+        max: 100
+      - name: b_bounds
+        kind: bounds
+        field: args.b
+        min: 0
+        max: 100
