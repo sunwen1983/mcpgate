@@ -10,6 +10,39 @@
 
 For the complete design, schemas, rule thresholds, and security model, see [dashboards-alerting-spec.md](dashboards-alerting-spec.md).
 
+## Usage metering: what counts against the quota
+
+The free tier allows 10,000 `tools/call` per user per UTC calendar
+month. Exactly which requests consume that allowance:
+
+**Counts (one per request):**
+
+- A `tools/call` the gateway serves, whether it succeeds, returns a
+  JSON-RPC error from your backend, or fails reaching the backend
+  (HTTP 502). An errored call still counts — the gateway did the work
+  and your backend may have too.
+- A `tools/call` answered from the gateway cache. A cache hit saves
+  your backend a call; it does not save quota.
+
+**Does not count:**
+
+- `tools/list` — tracked separately on the dashboard, never charged
+  against the quota.
+- A `tools/call` the gateway refuses before serving it: unknown or
+  revoked key (401), unknown user/server (404), a key belonging to
+  another user (403), a blocked or out-of-scope tool (403), quota
+  already exhausted (429), or per-key rate limit (429).
+- A `tools/call` turned away because the backend's circuit breaker
+  is open or its health check is failing (HTTP 503). The call was
+  never served, so it consumes no quota; it is recorded only in the
+  dashboard's 5xx counters.
+- Every other MCP method (for example `initialize` and `ping`).
+
+Usage is buffered in memory and flushed to the store every ~10
+seconds (or every 1,000 calls), so the dashboard can lag live
+traffic by a few seconds. The quota window resets at 00:00 UTC on
+the first day of each calendar month.
+
 ## Running `cmd/cloud`
 
 ### Command-line flags

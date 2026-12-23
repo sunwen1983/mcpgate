@@ -56,9 +56,12 @@ self-hosted gateway, with a dashboard for usage, server health, and
 alerts. Remote servers only: Cloud can't spawn your stdio processes.
 
 The free tier is the only tier right now: 10,000 `tools/call` per user per
-month (`tools/list` doesn't count against it), up to 5 servers and 3 API
-keys per user, 10 requests/second per key. There is no billing and no
-paid plan yet.
+month (`tools/list` doesn't count against it; a served call counts even
+if it errors or is answered from cache, while a call refused before
+serving — bad key, rate limit, open circuit breaker — doesn't), up to
+5 servers and 3 API keys per user, 10 requests/second per key. There is
+no billing and no paid plan yet. The exact counting rules are in
+[docs/cloud.md](docs/cloud.md#usage-metering-what-counts-against-the-quota).
 
 Honest status: Cloud is an early M1 running on a single small machine
 with SQLite storage, and tenant data can be lost on a redeploy. Use it to
