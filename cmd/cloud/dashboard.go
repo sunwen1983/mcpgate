@@ -14,7 +14,10 @@ import (
 	"github.com/sunwen1983/mcpgate/internal/cloud/alerts"
 )
 
-const sqliteDisclosureText = "M1 Beta Notice: Data is stored in a single SQLite database on one persistent volume with no automated backups yet. Volume loss means data loss (you can re-register servers and issue new API keys). Automated backups are planned for M2."
+const (
+	sqliteDisclosureText     = "M1 Beta Notice: Data is stored in a single SQLite database on one persistent volume with no automated backups yet. Volume loss means data loss (you can re-register servers and issue new API keys). Automated backups are planned for M2."
+	defaultQuickstartBaseURL = "https://mcpgate-cloud.fly.dev"
+)
 
 var (
 	dashboardTmpl = template.Must(template.New("dashboard").Parse(`<!DOCTYPE html>
@@ -30,6 +33,9 @@ var (
   table { width: 100%; border-collapse: collapse; margin-top: 0.5rem; }
   th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid #eee; font-size: 0.92rem; }
   code { background: #f4f4f6; padding: 0.15rem 0.35rem; border-radius: 4px; font-size: 0.88rem; }
+  pre { background: #f4f4f6; padding: 0.75rem 1rem; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; margin: 0.4rem 0 0.9rem; }
+  pre code { background: none; padding: 0; font-size: inherit; }
+  .snippet-header { display: flex; justify-content: space-between; align-items: center; margin-top: 0.75rem; }
   button { padding: 0.4rem 0.8rem; cursor: pointer; border: 1px solid #ccc; border-radius: 4px; background: #fff; }
   button.primary { background: #111; color: #fff; border-color: #111; }
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; }
@@ -253,6 +259,27 @@ var (
   </form>
 </section>
 
+<section id="quickstart">
+  <h2>Quickstart</h2>
+  <p>Authenticate requests with <code>X-API-Key: &lt;your-api-key&gt;</code> (or <code>Authorization: Bearer &lt;your-api-key&gt;</code>). Replace <code>&lt;your-api-key&gt;</code> with the key shown once at creation.</p>
+  <div class="snippet-header">
+    <strong>List tools (<code>tools/list</code>)</strong>
+    <button type="button" onclick="copySnippet('qs-tools-list', this)">Copy</button>
+  </div>
+  <pre><code id="qs-tools-list">curl -X POST {{.QuickstartURL}} \
+  -H 'Content-Type: application/json' \
+  -H 'X-API-Key: &lt;your-api-key&gt;' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'</code></pre>
+  <div class="snippet-header">
+    <strong>Call a tool (<code>tools/call</code>, e.g. <code>demo-echo</code>)</strong>
+    <button type="button" onclick="copySnippet('qs-tools-call', this)">Copy</button>
+  </div>
+  <pre><code id="qs-tools-call">curl -X POST {{.QuickstartURL}} \
+  -H 'Content-Type: application/json' \
+  -H 'X-API-Key: &lt;your-api-key&gt;' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello"}}}'</code></pre>
+</section>
+
 <section id="alerts-section">
   <h2>Alerts (Last 30 Days)</h2>
   {{if .AlertHistory}}
@@ -403,6 +430,15 @@ async function revokeKey(id) {
 async function ackAlert(id) {
   var data = await apiCall('POST', '/api/v1/alerts/' + encodeURIComponent(id) + '/ack', {});
   if (data) location.reload();
+}
+function copySnippet(id, btn) {
+  var el = document.getElementById(id);
+  if (!el || !navigator.clipboard) return;
+  navigator.clipboard.writeText(el.textContent).then(function() {
+    clearTimeout(btn._copyTimer);
+    btn.textContent = 'Copied';
+    btn._copyTimer = setTimeout(function() { btn.textContent = 'Copy'; }, 1500);
+  });
 }
 </script>
 </body>
@@ -771,6 +807,17 @@ func buildAlertViews(list []alertDTO, resetText string) ([]alertBannerView, []al
 	return banners, rows
 }
 
+func buildQuickstartURL(baseURL string, servers []serverRowView) string {
+	base := baseURL
+	if base == "" {
+		base = defaultQuickstartBaseURL
+	}
+	if len(servers) > 0 {
+		return base + servers[0].GatewayPath
+	}
+	return base + "/mcp/<user-id>/<server-name>"
+}
+
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	user, _, ok := s.authenticateSession(r)
 	if !ok {
@@ -832,6 +879,8 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	quotaView := buildQuotaCardView(usage.Month)
 	bannerAlerts, alertHistory := buildAlertViews(tenantAlerts, quotaView.ResetText)
 
+	quickstartURL := buildQuickstartURL(s.publicBaseURL, serverRows)
+
 	var buf bytes.Buffer
 	if err := dashboardTmpl.Execute(&buf, map[string]any{
 		"User":                  user,
@@ -847,6 +896,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		"UnattributedCallsText": formatInt(int64(usageServers.Unattributed.Calls)),
 		"Trend":                 buildDailyTrendView(usage.Days),
 		"BaseURL":               s.publicBaseURL,
+		"QuickstartURL":         quickstartURL,
 		"MaxServers":            cloud.MaxServersPerUser,
 		"MaxKeys":               cloud.MaxKeysPerUser,
 		"Disclosure":            sqliteDisclosureText,

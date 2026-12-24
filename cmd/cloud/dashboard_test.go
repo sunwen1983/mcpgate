@@ -480,3 +480,147 @@ func TestDashboardCreateAndRollKeyUpdateTableInPlace(t *testing.T) {
 		t.Error(`zero-keys dashboard missing id="no-api-keys" empty-state hook`)
 	}
 }
+
+func extractSection(t *testing.T, html, id string) (int, string) {
+	t.Helper()
+	marker := `<section id="` + id + `">`
+	start := strings.Index(html, marker)
+	if start == -1 {
+		t.Fatalf("dashboard HTML missing %s", marker)
+	}
+	end := strings.Index(html[start:], "</section>")
+	if end == -1 {
+		t.Fatalf("unterminated section id=%q", id)
+	}
+	return start, html[start : start+end]
+}
+
+func TestDashboardQuickstartWithServerAndKey(t *testing.T) {
+	f := newTestFixture(t, true)
+	srv := NewServer(f.store, Options{
+		PublicBaseURL: "https://mcpgate-cloud.fly.dev",
+		Now:           func() time.Time { return f.now },
+	})
+	u, cookie := f.createSessionCookie(t, 8701, "quickstart-user")
+
+	ctx := context.Background()
+	if _, err := f.store.CreateServer(ctx, u.ID, &cloud.Server{
+		Name: "demo-echo",
+		URL:  "http://127.0.0.1:9000",
+	}); err != nil {
+		t.Fatalf("CreateServer: %v", err)
+	}
+	plainKey, apiKey, err := f.store.CreateAPIKey(ctx, u.ID, "my-first-key")
+	if err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+
+	rr := doReq(srv, http.MethodGet, "/dashboard", "", cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard status = %d, want 200", rr.Code)
+	}
+	html := rr.Body.String()
+
+	// Quickstart section must appear after Registered Servers and API Keys.
+	serversIdx := strings.Index(html, `id="registered-servers"`)
+	keysIdx := strings.Index(html, `id="api-keys-table"`)
+	qsStart, qsHTML := extractSection(t, html, "quickstart")
+	if serversIdx == -1 || keysIdx == -1 || qsStart <= serversIdx || qsStart <= keysIdx {
+		t.Errorf("quickstart section should appear after registered-servers (%d) and api-keys-table (%d), got %d", serversIdx, keysIdx, qsStart)
+	}
+
+	wantURL := "https://mcpgate-cloud.fly.dev/mcp/" + u.ID + "/demo-echo"
+	for _, want := range []string{
+		"Quickstart",
+		"X-API-Key",
+		"Authorization: Bearer",
+		"&lt;your-api-key&gt;",
+		"curl",
+		wantURL,
+		"tools/list",
+		"tools/call",
+	} {
+		if !strings.Contains(qsHTML, want) {
+			t.Errorf("quickstart section missing %q\n%s", want, qsHTML)
+		}
+	}
+
+	// Never render real API key material anywhere in the page (or prefix in quickstart).
+	longMgkRe := regexp.MustCompile(`mgk_[A-Za-z0-9]{5,}`)
+	if match := longMgkRe.FindString(html); match != "" {
+		t.Fatalf("dashboard HTML leaked mgk_ token longer than 8 chars: %q", match)
+	}
+	for _, secret := range []string{plainKey, apiKey.KeyHash} {
+		if strings.Contains(html, secret) {
+			t.Fatalf("dashboard HTML leaked API key secret %q", secret)
+		}
+	}
+	if strings.Contains(qsHTML, apiKey.KeyPrefix) {
+		t.Errorf("quickstart section should use placeholder, not key prefix %q", apiKey.KeyPrefix)
+	}
+	if strings.Contains(html, "ZgotmplZ") {
+		t.Error("dashboard HTML contains html/template escaping sentinel ZgotmplZ")
+	}
+}
+
+func TestDashboardQuickstartURLFallbacks(t *testing.T) {
+	cases := []struct {
+		name          string
+		publicBaseURL string
+		serverName    string
+		wantURL       func(userID string) string
+	}{
+		{
+			name:          "no_servers_default_base",
+			publicBaseURL: "",
+			wantURL: func(_ string) string {
+				return "https://mcpgate-cloud.fly.dev/mcp/&lt;user-id&gt;/&lt;server-name&gt;"
+			},
+		},
+		{
+			name:          "no_servers_custom_base",
+			publicBaseURL: "https://cloud.example.com/",
+			wantURL: func(_ string) string {
+				return "https://cloud.example.com/mcp/&lt;user-id&gt;/&lt;server-name&gt;"
+			},
+		},
+		{
+			name:          "server_registered_default_base",
+			publicBaseURL: "",
+			serverName:    "github",
+			wantURL: func(userID string) string {
+				return "https://mcpgate-cloud.fly.dev/mcp/" + userID + "/github"
+			},
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTestFixture(t, true)
+			srv := NewServer(f.store, Options{
+				PublicBaseURL: tc.publicBaseURL,
+				Now:           func() time.Time { return f.now },
+			})
+			u, cookie := f.createSessionCookie(t, int64(8710+i), "qs-fallback-"+tc.name)
+			if tc.serverName != "" {
+				if _, err := f.store.CreateServer(context.Background(), u.ID, &cloud.Server{
+					Name: tc.serverName,
+					URL:  "https://public.example.com/mcp",
+				}); err != nil {
+					t.Fatalf("CreateServer: %v", err)
+				}
+			}
+
+			rr := doReq(srv, http.MethodGet, "/dashboard", "", cookie)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("GET /dashboard status = %d, want 200", rr.Code)
+			}
+			_, qsHTML := extractSection(t, rr.Body.String(), "quickstart")
+
+			want := tc.wantURL(u.ID)
+			if !strings.Contains(qsHTML, want) {
+				t.Errorf("quickstart section missing expected URL %q\n%s", want, qsHTML)
+			}
+		})
+	}
+}

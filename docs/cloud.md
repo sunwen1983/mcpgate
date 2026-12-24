@@ -10,6 +10,28 @@
 
 For the complete design, schemas, rule thresholds, and security model, see [dashboards-alerting-spec.md](dashboards-alerting-spec.md).
 
+## Quickstart: calling a registered server
+
+After registering a server and creating an API key in `/dashboard`, authenticate gateway requests with `X-API-Key: <your-api-key>` (or `Authorization: Bearer <your-api-key>`). Full key values are shown once at creation and are never displayed again.
+
+List tools (`tools/list`):
+
+```bash
+curl -X POST https://mcpgate-cloud.fly.dev/mcp/<user-id>/<server-name> \
+  -H 'Content-Type: application/json' \
+  -H 'X-API-Key: <your-api-key>' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+Call a tool (`tools/call`, e.g. against `demo-echo`):
+
+```bash
+curl -X POST https://mcpgate-cloud.fly.dev/mcp/<user-id>/<server-name> \
+  -H 'Content-Type: application/json' \
+  -H 'X-API-Key: <your-api-key>' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello"}}}'
+```
+
 ## Usage metering: what counts against the quota
 
 The free tier allows 10,000 `tools/call` per user per UTC calendar
