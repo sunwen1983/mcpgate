@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -43,9 +44,11 @@ type Options struct {
 	HTTPClient *http.Client
 
 	// Gateway reload poke endpoint, health snapshot endpoint (default
-	// http://127.0.0.1:8080/admin/tenants/health), and shared machine-local secret.
+	// http://127.0.0.1:8080/admin/tenants/health), proxy origin (derived from
+	// GatewayPokeURL or default http://127.0.0.1:8080), and shared machine-local secret.
 	GatewayPokeURL     string
 	GatewayHealthURL   string
+	GatewayProxyURL    string
 	TenantReloadSecret string
 
 	// DemoServerURL is the operator-configured loopback URL for the
@@ -104,6 +107,7 @@ type Server struct {
 	httpClient         *http.Client
 	gatewayPokeURL     string
 	gatewayHealthURL   string
+	gatewayProxyURL    *url.URL
 	tenantReloadSecret string
 	operatorKey        string
 	operatorGitHubIDs  map[int64]struct{}
@@ -174,6 +178,7 @@ func NewServer(store cloud.Store, opts Options) *Server {
 		httpClient:         httpClient,
 		gatewayPokeURL:     opts.GatewayPokeURL,
 		gatewayHealthURL:   healthURL,
+		gatewayProxyURL:    resolveGatewayProxyURL(opts.GatewayProxyURL, opts.GatewayPokeURL, logger),
 		tenantReloadSecret: opts.TenantReloadSecret,
 		operatorKey:        opts.OperatorKey,
 		operatorGitHubIDs:  parseOperatorGitHubIDs(opts.OperatorGitHubIDs, logger),
@@ -206,6 +211,9 @@ func NewServer(store cloud.Store, opts Options) *Server {
 func (s *Server) registerRoutes() {
 	// Liveness probe (no auth, works even without OAuth env).
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+
+	// Same-origin MCP gateway proxy (all methods; gateway enforces API-key auth).
+	s.mux.Handle("/mcp/", s.gatewayProxyHandler())
 
 	// Login & OAuth routes.
 	s.mux.HandleFunc("GET /login", s.handleLoginPage)

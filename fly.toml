@@ -1,8 +1,11 @@
 # fly.io deployment configuration for mcpgate Cloud (M1).
-# Single shared-cpu-1x 256MB Machine, no volume (SQLite lives on Machine rootfs;
-# loss on redeploy is accepted and disclosed for M1), free shared IPv4 + IPv6.
+# Single shared-cpu-1x 256MB Machine with a Fly volume mounted at /data
+# (SQLite now lives on the volume; MGK_DB_PATH=/data/tenants.db already points
+# there), free shared IPv4 + IPv6.
+# Note: create the volume before deploy (`flyctl volumes create mcpgate_data --region sjc`);
+# any existing rootfs DB does not migrate automatically.
 # Public ports:
-#   - 80 (redirect) / 443 (HTTPS) -> control plane (:8081)
+#   - 80 (redirect) / 443 (HTTPS) -> control plane (:8081, proxies /mcp/* to local :8080)
 #   - 8080 (HTTPS, TLS SNI)       -> gateway (:8080); /admin/tenants/* is loopback-only
 # Echo backend runs strictly on 127.0.0.1:9000 with no public mapping.
 
@@ -20,6 +23,10 @@ primary_region = "sjc"
   cpu_kind = "shared"
   cpus = 1
   memory = "256mb"
+
+[[mounts]]
+  source = "mcpgate_data"
+  destination = "/data"
 
 # Control plane (cmd/cloud, :8081) on standard HTTPS (443) + HTTP->HTTPS redirect (80).
 [[services]]
