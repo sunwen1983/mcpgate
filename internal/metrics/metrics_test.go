@@ -2,6 +2,9 @@ package metrics
 
 import (
 	"fmt"
+	"os"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -56,5 +59,36 @@ func TestObserveToolCallCapsCardinality(t *testing.T) {
 	}
 	if got["_other"] != 50 {
 		t.Fatalf("_other samples = %d, want 50", got["_other"])
+	}
+}
+
+// Every metric defined in metrics.go must be documented where an
+// operator would look: the README metrics table (self-hosted) or
+// docs/cloud.md (cloud mode). The cloud metrics shipped undocumented
+// once; this keeps the docs from drifting behind the code again.
+// Names are read from the source because a CounterVec/GaugeVec with
+// no label values yet exports nothing for Gather to see.
+func TestEveryMetricIsDocumented(t *testing.T) {
+	src, err := os.ReadFile("metrics.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var docs strings.Builder
+	for _, path := range []string{"../../README.md", "../../docs/cloud.md"} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		docs.Write(data)
+	}
+	nameRe := regexp.MustCompile(`Name:\s+"(mcpgate_[a-z_]+)"`)
+	names := nameRe.FindAllStringSubmatch(string(src), -1)
+	if len(names) == 0 {
+		t.Fatal("no metric names found in metrics.go; test is broken")
+	}
+	for _, m := range names {
+		if !strings.Contains(docs.String(), m[1]) {
+			t.Errorf("metric %s is not documented in README.md or docs/cloud.md", m[1])
+		}
 	}
 }

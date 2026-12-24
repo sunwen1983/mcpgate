@@ -159,6 +159,31 @@ All cloud control-plane environment variables are read with `os.Getenv` at start
 - **When wrong:** Non-numeric or non-positive entries are ignored with a `WARN` log (`ignoring invalid MGK_OPERATOR_GITHUB_IDS entry`). If an operator's GitHub ID is missing or mistyped, their signed-in session receives HTTP 404 on `/operator` and HTTP 401 on `/api/v1/operator/*`.
 - **Security:** Numeric GitHub IDs are not secrets, but configuring the allowlist strictly via environment variable keeps it out of the database and uneditable from any UI.
 
+## Operator metrics (cloud mode)
+
+In cloud mode the gateway's `GET /metrics` (Prometheus) accepts only
+the operator key (`MGK_OPERATOR_KEY`); tenant keys get HTTP 401, and
+with no operator key set the endpoint is closed to everyone. On top
+of the self-hosted metrics in the README table, cloud mode exports:
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `mcpgate_cloud_requests_rejected_total` | `reason` | Requests rejected before the body is read, by reason: `unauthorized`, `unknown_backend`, `wrong_tenant`, `quota_exceeded` |
+| `mcpgate_cloud_tenant_backends` | — | Tenant backends currently loaded in the gateway |
+| `mcpgate_cloud_tenant_breakers` | `state` | Tenant backends per circuit-breaker state (`closed`, `half_open`, `open`) |
+| `mcpgate_cloud_tenant_breaker_state` | `user_id`, `server` | Per-tenant-backend breaker state: `0` closed, `1` half-open, `2` open |
+| `mcpgate_cloud_usage_flush_total` | `result` | Usage-buffer flush attempts by outcome (`ok`, `error`) |
+| `mcpgate_cloud_usage_pending_calls` | — | Buffered `tools/call` count not yet flushed to the store |
+| `mcpgate_cloud_tenant_refresh_total` | `trigger`, `result` | Tenant-registry refresh attempts by trigger (`poke`, `poll`, `startup`) and outcome (`ok`, `error`) |
+
+The two usage series are the metering health check:
+`mcpgate_cloud_usage_pending_calls` should return to (near) zero
+between flushes, and any sustained growth in
+`mcpgate_cloud_usage_flush_total{result="error"}` means served calls
+are not reaching the store — quota counts will lag until it recovers.
+A rising `mcpgate_cloud_requests_rejected_total{reason="quota_exceeded"}`
+is tenants hitting their monthly cap, not an outage.
+
 ## Deploy status
 
 Cloud M1 Slice 5 deployed the control plane + gateway to fly.io as one
