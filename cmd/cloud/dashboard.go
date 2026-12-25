@@ -56,6 +56,12 @@ var (
   .health-degraded { background: #fef3c7; color: #92400e; }
   .health-down { background: #fee2e2; color: #991b1b; }
   .health-unknown { background: #e5e7eb; color: #374151; }
+  .plan-badge { display: inline-block; padding: 0.1rem 0.5rem; border-radius: 999px; font-size: 0.8rem; font-weight: 600; margin-left: 0.4rem; vertical-align: middle; }
+  .plan-free { background: #e5e7eb; color: #374151; }
+  .plan-pro { background: #dbeafe; color: #1e40af; }
+  .plan-team { background: #ede9fe; color: #5b21b6; }
+  .billing-notice { background: #eff6ff; border: 1px solid #bfdbfe; color: #1e3a8a; padding: 0.75rem 1rem; border-radius: 6px; margin-bottom: 1.5rem; font-size: 0.92rem; }
+  .plan-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; }
   .alert { background: #fff8e1; border: 1px solid #f0c36d; padding: 0.75rem 1rem; border-radius: 6px; margin: 1rem 0; display: none; }
   .alert-banners { display: flex; flex-direction: column; gap: 0.6rem; margin-bottom: 1.5rem; }
   .alert-banner { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: 0.75rem 1rem; border-radius: 6px; border: 1px solid #f0c36d; background: #fff8e1; color: #78350f; }
@@ -70,11 +76,16 @@ var (
 <header>
   <div>
     <strong>mcpgate Cloud</strong> &middot; Signed in as <strong>{{.User.GitHubLogin}}</strong> (<code>{{.User.ID}}</code>)
+    <span class="plan-badge plan-{{.Plan.ID}}">{{.Plan.Name}} plan</span>
   </div>
   <a href="/auth/logout">Sign out</a>
 </header>
 
 <div id="flash" class="alert" role="status"></div>
+
+{{if .BillingNotice}}
+<div class="billing-notice" role="status">{{.BillingNotice}}</div>
+{{end}}
 
 {{if .Alerts}}
 <div id="alert-banners" class="alert-banners" role="region" aria-label="Active alerts">
@@ -107,7 +118,7 @@ var (
       <div>Errors: {{.Usage.Month.Errors}} &middot; Total ms: {{.Usage.Month.TotalMS}}</div>
       <div class="muted">Counts update within ~10 seconds.</div>
       {{if .Quota.Exhausted}}
-      <div class="quota-exhausted-note">Calls to all your servers return HTTP 429 (<code>-32002 quota exceeded</code>) until the reset date. This includes <code>tools/list</code>.</div>
+      <div class="quota-exhausted-note">Calls to all your servers return HTTP 429 (<code>-32002 quota exceeded</code>) until the reset date. This includes <code>tools/list</code>.{{if and (eq .Plan.ID "free") .Billing.CheckoutEnabled}} Upgrade to Pro below for {{.Billing.ProQuotaText}} calls/month.{{end}}</div>
       {{end}}
     </div>
   </div>
@@ -280,6 +291,77 @@ var (
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello"}}}'</code></pre>
 </section>
 
+<section id="plans">
+  <h2>Plans &amp; Billing <span class="plan-badge plan-{{.Plan.ID}}">{{.Plan.Name}} plan</span></h2>
+  <p class="muted">No overage billing: reaching your monthly quota returns HTTP 429 until the next UTC month reset or a plan upgrade.</p>
+  <table id="plans-table">
+    <thead>
+      <tr>
+        <th>Feature</th>
+        {{range .Plans}}
+        <th>{{.Name}} ({{.PriceText}})</th>
+        {{end}}
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>tools/call</code> quota</td>
+        {{range .Plans}}<td>{{.QuotaText}}</td>{{end}}
+      </tr>
+      <tr>
+        <td>Servers</td>
+        {{range .Plans}}<td>{{.MaxServers}}</td>{{end}}
+      </tr>
+      <tr>
+        <td>API keys</td>
+        {{range .Plans}}<td>{{.MaxKeys}}</td>{{end}}
+      </tr>
+      <tr>
+        <td>Rate limit</td>
+        {{range .Plans}}<td>{{.RateLimitText}}</td>{{end}}
+      </tr>
+      <tr>
+        <td>Usage history</td>
+        {{range .Plans}}<td>{{.HistoryLabel}}</td>{{end}}
+      </tr>
+      <tr>
+        <td>Status / Action</td>
+        {{range .Plans}}
+        <td>
+          {{if eq .ID "free"}}
+            {{if .IsCurrent}}<strong>Current plan</strong>{{else}}<span class="muted">Included</span>{{end}}
+          {{else if eq .ID "pro"}}
+            {{if .IsCurrent}}
+              <div class="plan-actions">
+                <strong>Current plan</strong>
+                {{if $.Billing.CanOpenPortal}}
+                <button type="button" onclick="openBillingPortal()">Manage subscription</button>
+                {{end}}
+              </div>
+            {{else if eq $.Plan.ID "team"}}
+              <span class="muted">Included</span>
+            {{else if $.Billing.CheckoutEnabled}}
+              <div class="plan-actions">
+                {{if $.Billing.MonthlyEnabled}}
+                <button type="button" class="primary" onclick="startCheckout('monthly')">Upgrade to Pro ({{$.Billing.ProMonthlyText}})</button>
+                {{end}}
+                {{if $.Billing.YearlyEnabled}}
+                <button type="button" onclick="startCheckout('yearly')">Upgrade to Pro ({{$.Billing.ProYearlyText}})</button>
+                {{end}}
+              </div>
+            {{else}}
+              <span class="muted">Billing not yet enabled</span>
+            {{end}}
+          {{else}}
+            {{if .IsCurrent}}<strong>Current plan</strong>{{else}}<span class="muted">Contact / waitlist (not yet available for self-serve)</span>{{end}}
+          {{end}}
+        </td>
+        {{end}}
+      </tr>
+    </tbody>
+  </table>
+</section>
+
 <section id="alerts-section">
   <h2>Alerts (Last 30 Days)</h2>
   {{if .AlertHistory}}
@@ -431,6 +513,18 @@ async function ackAlert(id) {
   var data = await apiCall('POST', '/api/v1/alerts/' + encodeURIComponent(id) + '/ack', {});
   if (data) location.reload();
 }
+{{if and .Billing.CheckoutEnabled (eq .Plan.ID "free")}}
+async function startCheckout(interval) {
+  var data = await apiCall('POST', '/api/v1/billing/checkout', { interval: interval });
+  if (data && data.url) window.location.href = data.url;
+}
+{{end}}
+{{if .Billing.CanOpenPortal}}
+async function openBillingPortal() {
+  var data = await apiCall('POST', '/api/v1/billing/portal', {});
+  if (data && data.url) window.location.href = data.url;
+}
+{{end}}
 function copySnippet(id, btn) {
   var el = document.getElementById(id);
   if (!el || !navigator.clipboard) return;
@@ -575,6 +669,65 @@ type alertRowView struct {
 	ResolvedText  string
 	AckedText     string
 	DeliveredText string
+}
+
+type planColumnView struct {
+	ID            string
+	Name          string
+	PriceText     string
+	QuotaText     string
+	MaxServers    int
+	MaxKeys       int
+	RateLimitText string
+	HistoryLabel  string
+	IsCurrent     bool
+}
+
+type billingUIView struct {
+	CheckoutEnabled bool
+	MonthlyEnabled  bool
+	YearlyEnabled   bool
+	CanOpenPortal   bool
+	ProMonthlyText  string
+	ProYearlyText   string
+	ProQuotaText    string
+}
+
+func buildPlanColumnViews(currentPlanID string) []planColumnView {
+	plans := cloud.AllPlans()
+	out := make([]planColumnView, 0, len(plans))
+	for _, p := range plans {
+		priceText := "$0"
+		switch {
+		case p.MonthlyPriceUSD > 0 && p.YearlyPriceUSD > 0:
+			priceText = fmt.Sprintf("$%d/mo, $%d/yr", p.MonthlyPriceUSD, p.YearlyPriceUSD)
+		case p.MonthlyPriceUSD > 0:
+			priceText = fmt.Sprintf("$%d/mo", p.MonthlyPriceUSD)
+		}
+		out = append(out, planColumnView{
+			ID:            p.ID,
+			Name:          p.Name,
+			PriceText:     priceText,
+			QuotaText:     formatInt(p.MonthlyCallQuota) + "/mo",
+			MaxServers:    p.MaxServers,
+			MaxKeys:       p.MaxKeys,
+			RateLimitText: fmt.Sprintf("%.0f rps/key", p.RateRPS),
+			HistoryLabel:  p.HistoryLabel,
+			IsCurrent:     p.ID == currentPlanID,
+		})
+	}
+	return out
+}
+
+func billingNoticeForQuery(val string) string {
+	switch strings.TrimSpace(val) {
+	case "success":
+		return "Checkout completed. Your plan updates automatically once Stripe confirms the subscription."
+	case "canceled":
+		return "Checkout canceled. Your plan was not changed."
+	default:
+		return ""
+	}
 }
 
 func formatInt(n int64) string {
@@ -743,17 +896,20 @@ func formatAlertTimestamp(t *time.Time) string {
 	return t.UTC().Format("2006-01-02 15:04 UTC")
 }
 
-func formatAlertBannerMessage(a alertDTO, resetText string) (severity, message string) {
+func formatAlertBannerMessage(a alertDTO, planQuota int64, resetText string) (severity, message string) {
+	if planQuota <= 0 {
+		planQuota = cloud.PlanFor(cloud.PlanFree).MonthlyCallQuota
+	}
 	switch alerts.RuleID(a.Rule) {
 	case alerts.RuleQuota80:
 		used := int64(math.Round(a.Value))
-		pct := float64(used) * 100 / float64(cloud.FreeTierMonthlyQuota)
+		pct := float64(used) * 100 / float64(planQuota)
 		return "warning", fmt.Sprintf("You have used %s / %s tool calls (%.0f%%) this month. Quota resets %s.",
-			formatInt(used), formatInt(cloud.FreeTierMonthlyQuota), pct, resetText)
+			formatInt(used), formatInt(planQuota), pct, resetText)
 	case alerts.RuleQuota100:
 		used := int64(math.Round(a.Value))
 		return "danger", fmt.Sprintf("You have reached your monthly quota (%s / %s tool calls). Calls return HTTP 429 until %s.",
-			formatInt(used), formatInt(cloud.FreeTierMonthlyQuota), resetText)
+			formatInt(used), formatInt(planQuota), resetText)
 	case alerts.RuleBackendDown:
 		return "danger", fmt.Sprintf("Server %s is unavailable: its circuit breaker is open.", a.SubjectLabel)
 	case alerts.RuleBackendDegraded:
@@ -775,7 +931,7 @@ func formatAlertBannerMessage(a alertDTO, resetText string) (severity, message s
 	}
 }
 
-func buildAlertViews(list []alertDTO, resetText string) ([]alertBannerView, []alertRowView) {
+func buildAlertViews(list []alertDTO, planQuota int64, resetText string) ([]alertBannerView, []alertRowView) {
 	var banners []alertBannerView
 	rows := make([]alertRowView, 0, len(list))
 	for _, a := range list {
@@ -795,7 +951,7 @@ func buildAlertViews(list []alertDTO, resetText string) ([]alertBannerView, []al
 			DeliveredText: delivered,
 		})
 		if a.State == string(alerts.StateFiring) && a.AckedAt == nil {
-			sev, msg := formatAlertBannerMessage(a, resetText)
+			sev, msg := formatAlertBannerMessage(a, planQuota, resetText)
 			banners = append(banners, alertBannerView{
 				ID:       a.ID,
 				Rule:     a.Rule,
@@ -837,7 +993,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to load dashboard", http.StatusInternalServerError)
 		return
 	}
-	usage, status, errMsg := s.computeUsage(r, user.ID, "", 30)
+	usage, status, errMsg := s.computeUsage(r, user, "", 30)
 	if errMsg != "" {
 		s.logger.Error("dashboard load usage failed", "user_id", user.ID, "status", status)
 		http.Error(w, "failed to load dashboard", http.StatusInternalServerError)
@@ -845,7 +1001,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 	nowUTC := s.now().UTC()
 	monthStart := time.Date(nowUTC.Year(), nowUTC.Month(), 1, 0, 0, 0, 0, time.UTC)
-	usageServers, err := s.computeUsageServers(ctx, user.ID, monthStart, servers)
+	usageServers, err := s.computeUsageServers(ctx, user, monthStart, servers)
 	if err != nil {
 		s.logger.Error("dashboard load per-server usage failed", "user_id", user.ID, "error", err)
 		http.Error(w, "failed to load dashboard", http.StatusInternalServerError)
@@ -876,14 +1032,29 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to load dashboard", http.StatusInternalServerError)
 		return
 	}
+	plan := cloud.PlanFor(user.Plan)
 	quotaView := buildQuotaCardView(usage.Month)
-	bannerAlerts, alertHistory := buildAlertViews(tenantAlerts, quotaView.ResetText)
+	bannerAlerts, alertHistory := buildAlertViews(tenantAlerts, plan.MonthlyCallQuota, quotaView.ResetText)
 
 	quickstartURL := buildQuickstartURL(s.publicBaseURL, serverRows)
+	proPlan := cloud.PlanFor(cloud.PlanPro)
+	billingView := billingUIView{
+		CheckoutEnabled: s.billing.checkoutEnabled(),
+		MonthlyEnabled:  s.billing.monthlyEnabled(),
+		YearlyEnabled:   s.billing.yearlyEnabled(),
+		CanOpenPortal:   s.billing.portalEnabled() && user.StripeCustomerID != "",
+		ProMonthlyText:  fmt.Sprintf("$%d/mo", proPlan.MonthlyPriceUSD),
+		ProYearlyText:   fmt.Sprintf("$%d/yr", proPlan.YearlyPriceUSD),
+		ProQuotaText:    formatInt(proPlan.MonthlyCallQuota),
+	}
 
 	var buf bytes.Buffer
 	if err := dashboardTmpl.Execute(&buf, map[string]any{
 		"User":                  user,
+		"Plan":                  plan,
+		"Plans":                 buildPlanColumnViews(plan.ID),
+		"Billing":               billingView,
+		"BillingNotice":         billingNoticeForQuery(r.URL.Query().Get("billing")),
 		"Servers":               serverRows,
 		"Health":                healthByServer,
 		"Alerts":                bannerAlerts,
@@ -897,8 +1068,8 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		"Trend":                 buildDailyTrendView(usage.Days),
 		"BaseURL":               s.publicBaseURL,
 		"QuickstartURL":         quickstartURL,
-		"MaxServers":            cloud.MaxServersPerUser,
-		"MaxKeys":               cloud.MaxKeysPerUser,
+		"MaxServers":            plan.MaxServers,
+		"MaxKeys":               plan.MaxKeys,
 		"Disclosure":            sqliteDisclosureText,
 	}); err != nil {
 		s.logger.Error("dashboard template render failed", "user_id", user.ID, "error", err)

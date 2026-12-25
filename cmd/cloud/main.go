@@ -63,12 +63,19 @@ func main() {
 		OperatorWebhookFormat: os.Getenv("MGK_OPERATOR_WEBHOOK_FORMAT"),
 		OperatorKey:           os.Getenv("MGK_OPERATOR_KEY"),
 		OperatorGitHubIDs:     os.Getenv("MGK_OPERATOR_GITHUB_IDS"),
+		StripeSecretKey:       os.Getenv("STRIPE_SECRET_KEY"),
+		StripeWebhookSecret:   os.Getenv("STRIPE_WEBHOOK_SECRET"),
+		StripePriceProMonthly: os.Getenv("STRIPE_PRICE_PRO_MONTHLY"),
+		StripePriceProYearly:  os.Getenv("STRIPE_PRICE_PRO_YEARLY"),
 	}
 	if opts.GitHubClientID == "" || opts.GitHubClientSecret == "" || opts.OAuthCallbackURL == "" {
 		logger.Warn("GitHub OAuth env vars incomplete: /auth/github/* will return 503")
 	}
 	if opts.TenantReloadSecret == "" {
 		logger.Warn("MGK_TENANT_RELOAD_SECRET is not set: gateway reload pokes are disabled (60s poll still refreshes)")
+	}
+	if opts.StripeSecretKey == "" {
+		logger.Info("STRIPE_SECRET_KEY is not set: billing checkout and portal are disabled")
 	}
 
 	handler := NewServer(store, opts)

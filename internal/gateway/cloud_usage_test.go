@@ -517,7 +517,7 @@ func TestCloudKeyUsageQuotaExceededNotRateLimited(t *testing.T) {
 		t.Fatalf("poke = %d, want 200", status)
 	}
 	srvID := usageServerID(t, f.store, userA, "srv")
-	if err := f.store.RecordUsage(ctx, userA, srvID, time.Now(), cloud.FreeTierMonthlyQuota, 0, 0, 0); err != nil {
+	if err := f.store.RecordUsage(ctx, userA, srvID, time.Now(), 10_000, 0, 0, 0); err != nil {
 		t.Fatalf("RecordUsage: %v", err)
 	}
 	_, keyRecA, err := f.store.UserByKeyHash(ctx, cloud.HashAPIKey(keyA))
@@ -599,7 +599,7 @@ func TestCloudRejectionCounterLabels(t *testing.T) {
 	}
 	// 429 quota_exceeded
 	srvB := usageServerID(t, f.store, userB, "srv")
-	if err := f.store.RecordUsage(ctx, userB, srvB, time.Now(), cloud.FreeTierMonthlyQuota, 0, 0, 0); err != nil {
+	if err := f.store.RecordUsage(ctx, userB, srvB, time.Now(), 10_000, 0, 0, 0); err != nil {
 		t.Fatalf("RecordUsage: %v", err)
 	}
 	if status, _ := f.call(t, keyB, userB, "srv", callBody); status != http.StatusTooManyRequests {

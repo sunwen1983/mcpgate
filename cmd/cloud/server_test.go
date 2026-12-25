@@ -717,8 +717,8 @@ func TestUsageEndpointMatchesUsageDayAndQuota(t *testing.T) {
 	if resp.Today.Calls != 12 || resp.Today.ListCalls != 4 || resp.Today.Errors != 2 || resp.Today.TotalMS != 350 {
 		t.Fatalf("today = %+v", resp.Today)
 	}
-	if resp.Month.Quota != cloud.FreeTierMonthlyQuota || resp.Month.Used != 25 {
-		t.Fatalf("month quota/used = %d/%d, want %d/25", resp.Month.Used, resp.Month.Quota, cloud.FreeTierMonthlyQuota)
+	if resp.Month.Quota != 10_000 || resp.Month.Used != 25 {
+		t.Fatalf("month quota/used = %d/%d, want 10000/25", resp.Month.Quota, resp.Month.Used)
 	}
 
 	// Query 2 days for s1: aggregates today + yesterday.
@@ -787,8 +787,8 @@ func TestUsageQuotaPositionSnapshot(t *testing.T) {
 	if resp.AsOf != "2026-12-15T10:00:00Z" {
 		t.Fatalf("as_of = %q, want %q", resp.AsOf, "2026-12-15T10:00:00Z")
 	}
-	if resp.Month.Quota != cloud.FreeTierMonthlyQuota || resp.Month.Used != 8000 {
-		t.Fatalf("month quota/used = %d/%d, want %d/8000", resp.Month.Quota, resp.Month.Used, cloud.FreeTierMonthlyQuota)
+	if resp.Month.Quota != 10_000 || resp.Month.Used != 8000 {
+		t.Fatalf("month quota/used = %d/%d, want 10000/8000", resp.Month.Quota, resp.Month.Used)
 	}
 	if resp.Month.Remaining != 2000 {
 		t.Fatalf("month.remaining = %d, want 2000", resp.Month.Remaining)
@@ -1015,7 +1015,7 @@ func TestUsageResponseGoldenKeysBackwardsCompatible(t *testing.T) {
 	if todayObj["day"] != "2026-12-15" || todayObj["calls"] != float64(10) {
 		t.Fatalf("pre-existing today values altered: %v", todayObj)
 	}
-	if monthObj["month"] != "2026-12" || monthObj["quota"] != float64(cloud.FreeTierMonthlyQuota) || monthObj["used"] != float64(10) {
+	if monthObj["month"] != "2026-12" || monthObj["quota"] != float64(10_000) || monthObj["used"] != float64(10) {
 		t.Fatalf("pre-existing month values altered: %v", monthObj)
 	}
 }
@@ -1529,7 +1529,7 @@ func TestUsageRangeEliminatesNPlusOneStoreCalls(t *testing.T) {
 
 	// Register 5 servers and seed usage across 30 days (the old ~300-query scenario).
 	var servers []*cloud.Server
-	for i := 0; i < cloud.MaxServersPerUser; i++ {
+	for i := 0; i < 5; i++ {
 		s, err := mem.CreateServer(ctx, u.ID, &cloud.Server{
 			Name: "srv-" + string(rune('a'+i)),
 			URL:  "https://public.example.com/" + string(rune('a'+i)),
@@ -1549,7 +1549,7 @@ func TestUsageRangeEliminatesNPlusOneStoreCalls(t *testing.T) {
 	// 1. Direct computeUsage call: total store calls <= 3, zero UsageDay calls.
 	wrapped.reset()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/usage?days=30", nil)
-	resp, status, errMsg := srv.computeUsage(req, u.ID, "", 30)
+	resp, status, errMsg := srv.computeUsage(req, u, "", 30)
 	if status != http.StatusOK || errMsg != "" {
 		t.Fatalf("computeUsage status=%d err=%q", status, errMsg)
 	}

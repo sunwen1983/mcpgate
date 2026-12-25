@@ -80,13 +80,11 @@ const (
 
 // Tunable rule thresholds and cadence constants (spec §4.1, OQ-5).
 const (
-	// FreeTierMonthlyQuota mirrors cloud.FreeTierMonthlyQuota so this package
-	// remains independent of the store package.
-	FreeTierMonthlyQuota  = 10000
+	// DefaultMonthlyQuota is the fallback monthly tools/call quota when a
+	// UserQuota snapshot entry does not specify a plan quota (free tier).
+	DefaultMonthlyQuota   = 10000
 	QuotaWarnPercent      = 80
 	QuotaExhaustedPercent = 100
-	Quota80Threshold      = FreeTierMonthlyQuota * QuotaWarnPercent / 100      // 8,000 calls/month
-	Quota100Threshold     = FreeTierMonthlyQuota * QuotaExhaustedPercent / 100 // 10,000 calls/month
 
 	// Evaluation cadence, hysteresis, and re-notify defaults (OQ-5).
 	DefaultEvalInterval      = 60 * time.Second
@@ -331,6 +329,15 @@ func AllRules() []RuleSpec {
 	out := make([]RuleSpec, len(ruleSpecs))
 	copy(out, ruleSpecs)
 	return out
+}
+
+// QuotaThreshold returns the call count threshold for pct% of quota
+// (defaulting to DefaultMonthlyQuota when quota <= 0).
+func QuotaThreshold(quota int64, pct int) int64 {
+	if quota <= 0 {
+		quota = DefaultMonthlyQuota
+	}
+	return quota * int64(pct) / 100
 }
 
 // FormatEpisode formats an episode number n (>= 1) as "ep<n>" (§4.5).

@@ -10,13 +10,8 @@ import (
 	"time"
 )
 
-// FreeTierMonthlyQuota is the free tier's tools/call allowance per
-// user per calendar month (spec §3 decision, confirmed 2026-12-03).
-// tools/list never counts toward it.
-const FreeTierMonthlyQuota = 10000
-
 // QuotaWarnPercent and QuotaExhaustedPercent are the monthly quota
-// status thresholds (percentages of FreeTierMonthlyQuota). Both the
+// status thresholds (percentages of the user's plan quota). Both the
 // tenant dashboard and the alert rules share them so they cannot drift.
 const (
 	QuotaWarnPercent      = 80
@@ -27,9 +22,9 @@ const (
 var (
 	// ErrNotFound is returned when the requested row does not exist.
 	ErrNotFound = errors.New("cloud: not found")
-	// ErrTooManyKeys is returned when a user already has MaxKeysPerUser keys.
+	// ErrTooManyKeys is returned when a user already has their plan's max API keys.
 	ErrTooManyKeys = errors.New("cloud: too many API keys")
-	// ErrTooManyServers is returned when a user already has MaxServersPerUser servers.
+	// ErrTooManyServers is returned when a user already has their plan's max servers.
 	ErrTooManyServers = errors.New("cloud: too many servers")
 	// ErrDuplicateServerName is returned when a server name already exists for the user.
 	ErrDuplicateServerName = errors.New("cloud: server name already exists")
@@ -56,12 +51,14 @@ var (
 // {user} in gateway URLs; GitHub logins can be renamed without
 // breaking URLs.
 type User struct {
-	ID          string
-	GitHubID    int64
-	GitHubLogin string
-	AvatarURL   string
-	Plan        string
-	CreatedAt   time.Time
+	ID                   string
+	GitHubID             int64
+	GitHubLogin          string
+	AvatarURL            string
+	Plan                 string
+	StripeCustomerID     string
+	StripeSubscriptionID string
+	CreatedAt            time.Time
 }
 
 // APIKey is one user API key. Only KeyHash is ever persisted; the
@@ -243,6 +240,16 @@ type Store interface {
 	// one if githubID has not signed in before.
 	UpsertUser(ctx context.Context, githubID int64, login, avatarURL string) (*User, error)
 	UserByID(ctx context.Context, id string) (*User, error)
+	// UserByStripeCustomerID looks up a user by their Stripe customer ID,
+	// returning ErrNotFound if empty or unknown.
+	UserByStripeCustomerID(ctx context.Context, customerID string) (*User, error)
+	// UpdateUserPlan updates the user's plan (must be ValidPlan).
+	UpdateUserPlan(ctx context.Context, userID, plan string) error
+	// SetUserStripeCustomerID persists the user's Stripe customer ID.
+	SetUserStripeCustomerID(ctx context.Context, userID, customerID string) error
+	// SetUserStripeSubscription atomically updates the user's plan and
+	// stripe_subscription_id (and stripe_customer_id when non-empty).
+	SetUserStripeSubscription(ctx context.Context, userID, customerID, subscriptionID, plan string) error
 	// AllUsers returns all registered users ordered by created_at ASC, id ASC.
 	AllUsers(ctx context.Context) ([]*User, error)
 

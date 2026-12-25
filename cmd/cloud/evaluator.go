@@ -107,6 +107,16 @@ func (e *alertEvaluator) tick(ctx context.Context) error {
 		return err
 	}
 
+	allUsers, err := e.store.AllUsers(ctx)
+	if err != nil {
+		e.logger.Warn("alert evaluation gather failed", "source", "users", "error", err)
+		return err
+	}
+	quotaByUser := make(map[string]int64, len(allUsers))
+	for _, u := range allUsers {
+		quotaByUser[u.ID] = cloud.PlanFor(u.Plan).MonthlyCallQuota
+	}
+
 	abuseRows, err := e.store.KeyAbuseCandidates(ctx, now, alerts.KeyRateLimitedThreshold, alerts.KeyWrongTenantThreshold)
 	if err != nil {
 		e.logger.Warn("alert evaluation gather failed", "source", "key_usage_daily", "error", err)
@@ -132,6 +142,7 @@ func (e *alertEvaluator) tick(ctx context.Context) error {
 		snap.Quotas = append(snap.Quotas, alerts.UserQuota{
 			UserID:          uid,
 			Used:            used,
+			Quota:           quotaByUser[uid],
 			Quota80Notified: quota80Notified[uid],
 		})
 	}

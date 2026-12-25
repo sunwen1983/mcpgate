@@ -342,14 +342,17 @@ func (r *usageRecorder) recordKeyRejection(keyID, userID, kind string, at time.T
 	}
 }
 
-// checkQuota reports whether userID has used up the free-tier
-// monthly allowance at time at. A seed failure fails open (false)
-// and logs inside monthTotalLocked.
-func (r *usageRecorder) checkQuota(ctx context.Context, userID string, at time.Time) bool {
+// checkQuota reports whether userID has reached or exceeded quota at
+// time at. A seed failure fails open (false) and logs inside
+// monthTotalLocked.
+func (r *usageRecorder) checkQuota(ctx context.Context, userID string, quota int64, at time.Time) bool {
+	if quota <= 0 {
+		quota = cloud.PlanFor(cloud.PlanFree).MonthlyCallQuota
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	mt := r.monthTotalLocked(ctx, userID, at.UTC().Format("2006-01"))
-	return mt.base+mt.sinceSync >= cloud.FreeTierMonthlyQuota
+	return mt.base+mt.sinceSync >= quota
 }
 
 // flush writes every buffered usage_daily and key_usage_daily row to

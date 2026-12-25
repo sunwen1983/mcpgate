@@ -96,6 +96,17 @@ type Options struct {
 	// from env (MGK_OPERATOR_GITHUB_IDS) allowed to access operator routes
 	// via a GitHub session. Empty disables operator session auth (fail closed).
 	OperatorGitHubIDs string
+
+	// Stripe billing settings from env (STRIPE_SECRET_KEY,
+	// STRIPE_WEBHOOK_SECRET, STRIPE_PRICE_PRO_MONTHLY,
+	// STRIPE_PRICE_PRO_YEARLY). When unset, billing endpoints return 503
+	// cleanly and the dashboard hides checkout buttons.
+	StripeSecretKey       string
+	StripeWebhookSecret   string
+	StripePriceProMonthly string
+	StripePriceProYearly  string
+	// StripeAPIBaseURL overrides https://api.stripe.com (tests only).
+	StripeAPIBaseURL string
 }
 
 // Server is the mcpgate Cloud control plane HTTP handler.
@@ -118,6 +129,7 @@ type Server struct {
 	authLimiter        *ipRateLimiter
 	testChannelLimiter *ipRateLimiter
 	webhookSender      *webhookSender
+	billing            *stripeClient
 	pruner             *usagePruner
 	evaluator          *alertEvaluator
 	now                func() time.Time
@@ -189,6 +201,7 @@ func NewServer(store cloud.Store, opts Options) *Server {
 		authLimiter:        newIPRateLimiter(opts.AuthRateLimitMax, opts.AuthRateLimitWindow, nowFn),
 		testChannelLimiter: newIPRateLimiter(alertChannelTestRateLimitMax, alertChannelTestRateLimitWindow, nowFn),
 		webhookSender:      newWebhookSender(opts.SSRFLookup, nowFn, opts.WebhookTransport, webhookTimeout),
+		billing:            newStripeClient(opts, httpClient),
 		pruner:             newUsagePruner(store, logger, nowFn, opts.PruneInterval),
 		now:                nowFn,
 		mux:                http.NewServeMux(),
@@ -249,6 +262,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/alert-channel", s.requireAPISession(s.handlePutAlertChannel))
 	s.mux.HandleFunc("DELETE /api/v1/alert-channel", s.requireAPISession(s.handleDeleteAlertChannel))
 	s.mux.HandleFunc("POST /api/v1/alert-channel/test", s.requireAPISession(s.handleTestAlertChannel))
+
+	// Stripe billing (checkout/portal require session; webhook verifies Stripe-Signature).
+	s.mux.HandleFunc("POST /api/v1/billing/checkout", s.requireAPISession(s.handleBillingCheckout))
+	s.mux.HandleFunc("POST /api/v1/billing/portal", s.requireAPISession(s.handleBillingPortal))
+	s.mux.HandleFunc("POST /api/v1/billing/webhook", s.handleBillingWebhook)
 
 	// Operator HTML page (Slice D17; allowlisted GitHub session only).
 	s.mux.HandleFunc("GET /operator", s.requireOperatorPage(s.handleOperatorPage))

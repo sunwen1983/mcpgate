@@ -40,8 +40,8 @@ func safeKeyPrefix(prefix string) string {
 	return prefix
 }
 
-func computeQuotaMetrics(used int64) (quota, remaining int64, percentUsed float64, status string) {
-	quota = int64(cloud.FreeTierMonthlyQuota)
+func computeQuotaMetrics(used int64, planID string) (quota, remaining int64, percentUsed float64, status string) {
+	quota = cloud.PlanFor(planID).MonthlyCallQuota
 	remaining = quota - used
 	if remaining < 0 {
 		remaining = 0
@@ -107,7 +107,10 @@ func (s *Server) computeOperatorSummary(ctx context.Context) (*operatorSummaryDT
 		return nil, err
 	}
 
-	quota := int64(cloud.FreeTierMonthlyQuota)
+	planByUser := make(map[string]string, len(users))
+	for _, u := range users {
+		planByUser[u.ID] = u.Plan
+	}
 	var (
 		activeToday     int
 		totalCallsToday int64
@@ -120,6 +123,7 @@ func (s *Server) computeOperatorSummary(ctx context.Context) (*operatorSummaryDT
 	// is exact and avoids querying inactive tenants.
 	for userID, monthCalls := range monthUsage {
 		totalCallsMonth += monthCalls
+		quota := cloud.PlanFor(planByUser[userID]).MonthlyCallQuota
 		if quota > 0 {
 			if monthCalls*100 >= quota*cloud.QuotaWarnPercent {
 				users80++
@@ -284,7 +288,7 @@ func (s *Server) computeOperatorTenants(ctx context.Context, sortKey string, pag
 		}
 
 		used := monthUsage[u.ID]
-		quota, _, pct, status := computeQuotaMetrics(used)
+		quota, _, pct, status := computeQuotaMetrics(used, u.Plan)
 		rows = append(rows, operatorTenantDTO{
 			UserID:            u.ID,
 			GitHubLogin:       u.GitHubLogin,
@@ -516,7 +520,7 @@ func (s *Server) computeOperatorTenantDetail(ctx context.Context, userID string)
 	if err != nil {
 		return nil, err
 	}
-	quota, remaining, pct, status := computeQuotaMetrics(monthUsed)
+	quota, remaining, pct, status := computeQuotaMetrics(monthUsed, user.Plan)
 	monthUsage := operatorTenantMonthUsageDTO{
 		Month:       today.Format("2006-01"),
 		Quota:       quota,

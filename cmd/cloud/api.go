@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"mime"
@@ -139,7 +140,8 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request, user
 	if err != nil {
 		switch {
 		case errors.Is(err, cloud.ErrTooManyServers):
-			writeJSONError(w, http.StatusConflict, "server limit reached (max 5 servers per user)")
+			plan := cloud.PlanFor(user.Plan)
+			writeJSONError(w, http.StatusConflict, fmt.Sprintf("server limit reached (max %d servers on %s plan)", plan.MaxServers, plan.Name))
 		case errors.Is(err, cloud.ErrDuplicateServerName):
 			writeJSONError(w, http.StatusConflict, "server name already exists")
 		default:
@@ -172,7 +174,8 @@ func (s *Server) handleCreateDemoServer(w http.ResponseWriter, r *http.Request, 
 		case errors.Is(err, cloud.ErrDuplicateServerName):
 			writeJSONError(w, http.StatusConflict, "demo-echo server is already registered")
 		case errors.Is(err, cloud.ErrTooManyServers):
-			writeJSONError(w, http.StatusConflict, "server limit reached (max 5 servers per user)")
+			plan := cloud.PlanFor(user.Plan)
+			writeJSONError(w, http.StatusConflict, fmt.Sprintf("server limit reached (max %d servers on %s plan)", plan.MaxServers, plan.Name))
 		default:
 			s.logger.Error("create demo server failed", "user_id", user.ID, "error", err)
 			writeJSONError(w, http.StatusInternalServerError, "failed to create demo server")
@@ -359,7 +362,8 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request, user *c
 	plain, k, err := s.store.CreateAPIKey(r.Context(), user.ID, name)
 	if err != nil {
 		if errors.Is(err, cloud.ErrTooManyKeys) {
-			writeJSONError(w, http.StatusConflict, "API key limit reached (max 3 keys per user)")
+			plan := cloud.PlanFor(user.Plan)
+			writeJSONError(w, http.StatusConflict, fmt.Sprintf("API key limit reached (max %d keys on %s plan)", plan.MaxKeys, plan.Name))
 			return
 		}
 		s.logger.Error("create api key failed", "user_id", user.ID, "error", err)
@@ -420,7 +424,8 @@ func (s *Server) handleRollKey(w http.ResponseWriter, r *http.Request, user *clo
 	plain, newKey, err := s.store.CreateAPIKey(r.Context(), user.ID, name)
 	if err != nil {
 		if errors.Is(err, cloud.ErrTooManyKeys) {
-			writeJSONError(w, http.StatusConflict, "API key limit reached (max 3 keys per user)")
+			plan := cloud.PlanFor(user.Plan)
+			writeJSONError(w, http.StatusConflict, fmt.Sprintf("API key limit reached (max %d keys on %s plan)", plan.MaxKeys, plan.Name))
 			return
 		}
 		s.logger.Error("roll create api key failed", "user_id", user.ID, "error", err)
@@ -498,8 +503,9 @@ type usageResponseDTO struct {
 	AsOf      string        `json:"as_of"`
 }
 
-func (s *Server) computeUsage(r *http.Request, userID, serverID string, days int) (*usageResponseDTO, int, string) {
+func (s *Server) computeUsage(r *http.Request, user *cloud.User, serverID string, days int) (*usageResponseDTO, int, string) {
 	ctx := r.Context()
+	userID := user.ID
 	servers, err := s.store.ServersForUser(ctx, userID)
 	if err != nil {
 		return nil, http.StatusInternalServerError, "failed to load servers"
@@ -581,7 +587,7 @@ func (s *Server) computeUsage(r *http.Request, userID, serverID string, days int
 		return nil, http.StatusInternalServerError, "failed to read monthly quota"
 	}
 	resetAt := monthStart.AddDate(0, 1, 0)
-	quota := int64(cloud.FreeTierMonthlyQuota)
+	quota := cloud.PlanFor(user.Plan).MonthlyCallQuota
 	remaining := quota - monthUsed
 	if remaining < 0 {
 		remaining = 0
@@ -628,7 +634,7 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request, user *cloud
 		}
 		days = n
 	}
-	resp, status, errMsg := s.computeUsage(r, user.ID, serverID, days)
+	resp, status, errMsg := s.computeUsage(r, user, serverID, days)
 	if errMsg != "" {
 		writeJSONError(w, status, errMsg)
 		return
@@ -660,7 +666,8 @@ type usageServersResponseDTO struct {
 	Unattributed usageUnattributedDTO `json:"unattributed"`
 }
 
-func (s *Server) computeUsageServers(ctx context.Context, userID string, monthStart time.Time, servers []*cloud.Server) (*usageServersResponseDTO, error) {
+func (s *Server) computeUsageServers(ctx context.Context, user *cloud.User, monthStart time.Time, servers []*cloud.Server) (*usageServersResponseDTO, error) {
+	userID := user.ID
 	nowUTC := s.now().UTC()
 	today := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
 	monthEnd := monthStart.AddDate(0, 1, -1)
@@ -688,7 +695,7 @@ func (s *Server) computeUsageServers(ctx context.Context, userID string, monthSt
 
 	known := make(map[string]struct{}, len(servers))
 	out := make([]usageServerDTO, 0, len(servers))
-	quota := float64(cloud.FreeTierMonthlyQuota)
+	quota := float64(cloud.PlanFor(user.Plan).MonthlyCallQuota)
 	for _, srv := range servers {
 		known[srv.ID] = struct{}{}
 		m := monthByServer[srv.ID]
@@ -769,7 +776,7 @@ func (s *Server) handleUsageServers(w http.ResponseWriter, r *http.Request, user
 		writeJSONError(w, http.StatusInternalServerError, "failed to load servers")
 		return
 	}
-	resp, err := s.computeUsageServers(ctx, user.ID, monthStart, servers)
+	resp, err := s.computeUsageServers(ctx, user, monthStart, servers)
 	if err != nil {
 		s.logger.Error("usage by server failed", "user_id", user.ID, "error", err)
 		writeJSONError(w, http.StatusInternalServerError, "failed to read usage")

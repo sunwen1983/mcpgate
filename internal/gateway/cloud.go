@@ -153,33 +153,32 @@ func parseTenantPath(rest string) (userID, server string, ok bool) {
 // tenant store. It returns false when no key was presented, the hash
 // is unknown, or the key is revoked — all three are 401, so the
 // caller does not distinguish them (and neither does the log).
-func (g *Gateway) authenticateCloudKey(r *http.Request) (*cloud.APIKey, bool) {
+func (g *Gateway) authenticateCloudKey(r *http.Request) (*cloud.User, *cloud.APIKey, bool) {
 	presented := auth.ExtractAPIKey(r)
 	if presented == "" {
-		return nil, false
+		return nil, nil, false
 	}
-	_, key, err := g.cloudStore.UserByKeyHash(r.Context(), cloud.HashAPIKey(presented))
+	user, key, err := g.cloudStore.UserByKeyHash(r.Context(), cloud.HashAPIKey(presented))
 	if err != nil || key.Revoked() {
-		return nil, false
+		return nil, nil, false
 	}
-	return key, true
+	return user, key, true
 }
 
 // cloudAPIKeyToConfig adapts a tenant key to the config.APIKey the
 // request path already works with. Name is the key ID (opaque and
 // unique per key — D5: the limiter is keyed by key id, not key name,
 // because names are only unique per user). The rate limit comes from
-// the key itself; the store defaults it to 10 rps / burst 20. The
-// Key field is left empty: authentication already happened, and the
-// value must not be carried further.
-func cloudAPIKeyToConfig(key *cloud.APIKey) config.APIKey {
-	rate := config.RateLimit{Rate: key.RateRPS, Burst: key.RateBurst}
-	if rate.Rate <= 0 {
-		rate.Rate = 10
+// the user's current plan so plan upgrades/downgrades apply immediately
+// to existing keys. The Key field is left empty: authentication already
+// happened, and the value must not be carried further.
+func cloudAPIKeyToConfig(user *cloud.User, key *cloud.APIKey) config.APIKey {
+	planID := ""
+	if user != nil {
+		planID = user.Plan
 	}
-	if rate.Burst <= 0 {
-		rate.Burst = 20
-	}
+	plan := cloud.PlanFor(planID)
+	rate := config.RateLimit{Rate: plan.RateRPS, Burst: plan.RateBurst}
 	return config.APIKey{Name: key.ID, RateLimit: &rate}
 }
 

@@ -19,19 +19,9 @@ import (
 	"math/big"
 )
 
-// Free-tier limits, decided 2026-12-03 (spec §8).
-const (
-	// MonthlyCallQuota is the free-tier tools/call budget per user per
-	// calendar month. tools/list does not count toward it.
-	MonthlyCallQuota = 10_000
-	// MaxServersPerUser is the free-tier server cap.
-	MaxServersPerUser = 5
-	// MaxKeysPerUser is the free-tier API key cap.
-	MaxKeysPerUser = 3
-	// UsageRetentionDays is how long usage_daily rows are kept; older
-	// rows are deleted, with no rollup in M1.
-	UsageRetentionDays = 90
-)
+// UsageRetentionDays is how long usage_daily rows are kept; older
+// rows are deleted, with no rollup in M1.
+const UsageRetentionDays = 90
 
 // KeyPrefixStr is the API key prefix. The full format is
 // `mgk_` + 32 random alphanumeric chars.

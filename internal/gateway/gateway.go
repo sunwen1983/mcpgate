@@ -109,6 +109,12 @@ type backendState struct {
 	tracker *tenantHealthTracker
 }
 
+type cachedLimiter struct {
+	limiter rateLimiter
+	rate    float64
+	burst   int
+}
+
 // rateLimiter is the Allow contract shared by the in-process limiter
 // and the Redis-backed limiter, so the gateway can hold either.
 type rateLimiter interface {
@@ -137,7 +143,7 @@ type Gateway struct {
 	// dropping the JWKS and introspection caches.
 	oidc       *auth.Verifier
 	oauth      *auth.Introspector
-	limiters   map[string]rateLimiter // key name -> limiter
+	limiters   map[string]cachedLimiter // key name -> limiter + configured rate/burst
 	limitersMu sync.Mutex
 	// keyTraffic tallies authenticated requests per API key name for
 	// the web console (/admin/stats); names only, never key values.
@@ -206,7 +212,7 @@ func newGateway(cfg *config.Config, logger *slog.Logger, configPath string, fact
 		startedAt:  nowFn(),
 		loadedAt:   nowFn(),
 		auth:       auth.New(cfg.APIKeys, nil, nil),
-		limiters:   map[string]rateLimiter{},
+		limiters:   map[string]cachedLimiter{},
 		keyTraffic: newKeyTrafficTracker(),
 		backends:   map[string]*backendState{},
 		logger:     logger,
@@ -472,12 +478,12 @@ func (g *Gateway) notifyToolsChanged() {
 // caller took, so a reload mid-request cannot change the limit the
 // request is judged against.
 func (g *Gateway) limiterFor(cfg *config.Config, key config.APIKey) rateLimiter {
+	rl := cfg.RateLimitFor(key)
 	g.limitersMu.Lock()
 	defer g.limitersMu.Unlock()
-	if l, ok := g.limiters[key.Name]; ok {
-		return l
+	if entry, ok := g.limiters[key.Name]; ok && entry.rate == rl.Rate && entry.burst == rl.Burst {
+		return entry.limiter
 	}
-	rl := cfg.RateLimitFor(key)
 	var l rateLimiter
 	if g.redisClient != nil {
 		l = ratelimit.NewRedisWithClock(g.redisClient, rl.Rate, rl.Burst, cfg.Redis.Prefix(), time.Now, func(err error) {
@@ -486,7 +492,7 @@ func (g *Gateway) limiterFor(cfg *config.Config, key config.APIKey) rateLimiter 
 	} else {
 		l = ratelimit.New(rl.Rate, rl.Burst)
 	}
-	g.limiters[key.Name] = l
+	g.limiters[key.Name] = cachedLimiter{limiter: l, rate: rl.Rate, burst: rl.Burst}
 	return l
 }
 
@@ -1068,7 +1074,7 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 			writeRPCError(w, http.StatusNotFound, nil, -32601, "unknown backend")
 			return
 		}
-		ckey, ok := g.authenticateCloudKey(r)
+		cuser, ckey, ok := g.authenticateCloudKey(r)
 		if !ok {
 			metrics.CloudRequestsRejected.WithLabelValues("unauthorized").Inc()
 			log.Info("request rejected", "reason", "unauthorized", "backend", serverName, "tenant", userID)
@@ -1094,19 +1100,24 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 		if err := g.cloudStore.TouchKey(r.Context(), ckey.ID, g.now()); err != nil {
 			log.Warn("touch key failed", "error", err)
 		}
+		plan := cloud.PlanFor(cuser.Plan)
 		// Quota check (Slice 3): after auth + owner, before the
 		// shared rate limit below. It runs before the body is read,
 		// so the method is unknown and every request is gated while
 		// the user is over quota — tools/list included, though
 		// tools/list itself never consumes quota.
-		if g.usageRecorder.checkQuota(r.Context(), userID, g.now()) {
+		if g.usageRecorder.checkQuota(r.Context(), userID, plan.MonthlyCallQuota, g.now()) {
 			metrics.CloudRequestsRejected.WithLabelValues("quota_exceeded").Inc()
-			log.Info("request rejected", "reason", "quota_exceeded", "backend", serverName, "tenant", userID)
-			writeRPCError(w, http.StatusTooManyRequests, nil, -32002, "quota exceeded")
+			log.Info("request rejected", "reason", "quota_exceeded", "backend", serverName, "tenant", userID, "plan", plan.ID)
+			msg := "quota exceeded — monthly plan limit reached"
+			if plan.ID == cloud.PlanFree {
+				msg = "quota exceeded — upgrade to Pro in your dashboard for 250,000 calls/month"
+			}
+			writeRPCError(w, http.StatusTooManyRequests, nil, -32002, msg)
 			return
 		}
 		usageUserID, usageServerID, usageKeyID = userID, snap.serverID, ckey.ID
-		apiKey = cloudAPIKeyToConfig(ckey)
+		apiKey = cloudAPIKeyToConfig(cuser, ckey)
 		g.mu.RLock()
 		cfg = g.cfg
 		g.mu.RUnlock()

@@ -129,7 +129,66 @@ func (m *MemStore) UserByID(ctx context.Context, id string) (*User, error) {
 	if !ok {
 		return nil, ErrNotFound
 	}
-	return u, nil
+	cp := *u
+	return &cp, nil
+}
+
+func (m *MemStore) UserByStripeCustomerID(ctx context.Context, customerID string) (*User, error) {
+	if customerID == "" {
+		return nil, ErrNotFound
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, u := range m.users {
+		if u.StripeCustomerID == customerID {
+			cp := *u
+			return &cp, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (m *MemStore) UpdateUserPlan(ctx context.Context, userID, plan string) error {
+	if !ValidPlan(plan) {
+		return ErrInvalidPlan
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	u.Plan = plan
+	return nil
+}
+
+func (m *MemStore) SetUserStripeCustomerID(ctx context.Context, userID, customerID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	u.StripeCustomerID = customerID
+	return nil
+}
+
+func (m *MemStore) SetUserStripeSubscription(ctx context.Context, userID, customerID, subscriptionID, plan string) error {
+	if !ValidPlan(plan) {
+		return ErrInvalidPlan
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	u.Plan = plan
+	if customerID != "" {
+		u.StripeCustomerID = customerID
+	}
+	u.StripeSubscriptionID = subscriptionID
+	return nil
 }
 
 func (m *MemStore) AllUsers(ctx context.Context) ([]*User, error) {
@@ -153,13 +212,18 @@ func (m *MemStore) AllUsers(ctx context.Context) ([]*User, error) {
 func (m *MemStore) CreateAPIKey(ctx context.Context, userID, name string) (string, *APIKey, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	u, ok := m.users[userID]
+	if !ok {
+		return "", nil, ErrNotFound
+	}
+	spec := PlanFor(u.Plan)
 	count := 0
 	for _, k := range m.keys {
 		if k.UserID == userID {
 			count++
 		}
 	}
-	if count >= MaxKeysPerUser {
+	if count >= spec.MaxKeys {
 		return "", nil, ErrTooManyKeys
 	}
 	plain, err := GenerateAPIKey()
@@ -173,7 +237,7 @@ func (m *MemStore) CreateAPIKey(ctx context.Context, userID, name string) (strin
 	k := &APIKey{
 		ID: id, UserID: userID, Name: name,
 		KeyHash: HashAPIKey(plain), KeyPrefix: KeyPrefix(plain),
-		Scopes: "", RateRPS: 10, RateBurst: 20, CreatedAt: time.Now(),
+		Scopes: "", RateRPS: spec.RateRPS, RateBurst: spec.RateBurst, CreatedAt: time.Now(),
 	}
 	m.keys[id] = k
 	m.byHash[k.KeyHash] = id
@@ -271,6 +335,11 @@ func (m *MemStore) CreateServer(ctx context.Context, userID string, srv *Server)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	u, ok := m.users[userID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	spec := PlanFor(u.Plan)
 	count := 0
 	for _, s := range m.servers {
 		if s.UserID == userID {
@@ -280,7 +349,7 @@ func (m *MemStore) CreateServer(ctx context.Context, userID string, srv *Server)
 			}
 		}
 	}
-	if count >= MaxServersPerUser {
+	if count >= spec.MaxServers {
 		return nil, ErrTooManyServers
 	}
 	// Encrypt at rest exactly like SQLiteStore: the map holds the

@@ -38,9 +38,12 @@ type Snapshot struct {
 type UserQuota struct {
 	UserID string
 	Used   int64
+	// Quota is the user's monthly tools/call quota from their plan.
+	// When <= 0, DefaultMonthlyQuota (free tier) is used.
+	Quota int64
 	// Quota80Notified indicates that a quota_80 firing notification was already
 	// delivered for this user in the current UTC month. When false and Used
-	// reaches Quota100Threshold, quota_80 is emitted as StateSuppressed.
+	// reaches 100% of Quota, quota_80 is emitted as StateSuppressed.
 	Quota80Notified bool
 }
 
@@ -244,12 +247,15 @@ func evalQuotas(snap Snapshot, prev State, monthKey string, desired *[]Desired, 
 		prev80 := prev.Instances[key80]
 		prev100 := prev.Instances[key100]
 
-		prev80SamePeriod := prev80.Active && prev80.ActivePeriodKey == monthKey
-		prev100SamePeriod := prev100.Active && prev100.ActivePeriodKey == monthKey
+		thresh80 := QuotaThreshold(q.Quota, QuotaWarnPercent)
+		thresh100 := QuotaThreshold(q.Quota, QuotaExhaustedPercent)
+
+		prev80SamePeriod := prev80.Active && prev80.ActivePeriodKey == monthKey && (prev80.LastThreshold == 0 || prev80.LastThreshold >= float64(thresh80))
+		prev100SamePeriod := prev100.Active && prev100.ActivePeriodKey == monthKey && (prev100.LastThreshold == 0 || prev100.LastThreshold >= float64(thresh100))
 		prior80Notified := q.Quota80Notified || (prev80.ActivePeriodKey == monthKey && prev80.Notified)
 
-		fire100 := q.Used >= Quota100Threshold || prev100SamePeriod
-		fire80 := q.Used >= Quota80Threshold || prev80SamePeriod
+		fire100 := q.Used >= thresh100 || prev100SamePeriod
+		fire80 := q.Used >= thresh80 || prev80SamePeriod
 
 		if fire100 {
 			d100 := Desired{
@@ -261,7 +267,7 @@ func evalQuotas(snap Snapshot, prev State, monthKey string, desired *[]Desired, 
 				PeriodKey:       monthKey,
 				State:           StateFiring,
 				Value:           float64(q.Used),
-				Threshold:       float64(Quota100Threshold),
+				Threshold:       float64(thresh100),
 				ConsecutiveHits: 1,
 			}
 			*desired = append(*desired, d100)
@@ -289,7 +295,7 @@ func evalQuotas(snap Snapshot, prev State, monthKey string, desired *[]Desired, 
 				PeriodKey:       monthKey,
 				State:           state80,
 				Value:           float64(q.Used),
-				Threshold:       float64(Quota80Threshold),
+				Threshold:       float64(thresh80),
 				ConsecutiveHits: 1,
 			}
 			*desired = append(*desired, d80)
@@ -316,7 +322,7 @@ func evalQuotas(snap Snapshot, prev State, monthKey string, desired *[]Desired, 
 				PeriodKey:       monthKey,
 				State:           StateFiring,
 				Value:           float64(q.Used),
-				Threshold:       float64(Quota80Threshold),
+				Threshold:       float64(thresh80),
 				ConsecutiveHits: 1,
 			}
 			*desired = append(*desired, d80)
@@ -349,9 +355,13 @@ func evalQuotas(snap Snapshot, prev State, monthKey string, desired *[]Desired, 
 		if label == "" {
 			label = "monthly quota"
 		}
-		threshold := float64(Quota80Threshold)
-		if k.Rule == RuleQuota100 {
-			threshold = float64(Quota100Threshold)
+		threshold := inst.LastThreshold
+		if threshold <= 0 {
+			if k.Rule == RuleQuota100 {
+				threshold = float64(QuotaThreshold(0, QuotaExhaustedPercent))
+			} else {
+				threshold = float64(QuotaThreshold(0, QuotaWarnPercent))
+			}
 		}
 		state := inst.ActiveState
 		if state == "" {

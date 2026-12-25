@@ -32,10 +32,26 @@ curl -X POST https://mcpgate-cloud.fly.dev/mcp/<user-id>/<server-name> \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello"}}}'
 ```
 
+## Plans and quotas
+
+mcpgate Cloud enforces hard plan limits with no overage billing: hitting a plan's monthly `tools/call` cap returns HTTP 429 (`-32002 quota exceeded`) until the next UTC month reset or a plan upgrade.
+
+| | Free | Pro ($19/mo, $190/yr) | Team ($49/mo — listed, not yet sold) |
+|---|---|---|---|
+| `tools/call` quota | 10,000/mo | 250,000/mo | 2,000,000/mo |
+| Servers | 5 | 20 | 50 |
+| API keys | 3 | 10 | 30 |
+| Rate limit | 10 rps/key | 50 rps/key | 200 rps/key |
+| Usage history | Current month | 90 days | 1 year |
+
+- **Free** is the default for all new and existing accounts.
+- **Pro** is available via Stripe Checkout (monthly or yearly subscription) once Stripe environment variables are configured.
+- **Team** is listed for reference only and is **not yet available for self-serve purchase** (contact / waitlist only; no checkout flow).
+- **Usage retention note**: SQLite pruning currently uses a global 90-day window (`UsageRetentionDays = 90`); per-plan retention (1-year retention for Team) will be added when Team launches.
+
 ## Usage metering: what counts against the quota
 
-The free tier allows 10,000 `tools/call` per user per UTC calendar
-month. Exactly which requests consume that allowance:
+Each plan includes a monthly `tools/call` quota (10,000 on Free, 250,000 on Pro, 2,000,000 on Team) per user per UTC calendar month. Exactly which requests consume that allowance:
 
 **Counts (one per request):**
 
@@ -180,6 +196,82 @@ All cloud control-plane environment variables are read with `os.Getenv` at start
 - **When unset:** Disables operator session authentication (fail closed). `GET /operator` returns HTTP 404 for all users, and GitHub sessions cannot access `/api/v1/operator/*`.
 - **When wrong:** Non-numeric or non-positive entries are ignored with a `WARN` log (`ignoring invalid MGK_OPERATOR_GITHUB_IDS entry`). If an operator's GitHub ID is missing or mistyped, their signed-in session receives HTTP 404 on `/operator` and HTTP 401 on `/api/v1/operator/*`.
 - **Security:** Numeric GitHub IDs are not secrets, but configuring the allowlist strictly via environment variable keeps it out of the database and uneditable from any UI.
+
+### Stripe billing environment variables
+
+Stripe billing is optional. When `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, or the relevant price ID is unset, the dashboard still displays the plans table with "Billing not yet enabled", hides upgrade buttons, and `/api/v1/billing/*` returns HTTP 503 cleanly. Set `MGK_PUBLIC_BASE_URL` in production so Checkout and Billing Portal return URLs never rely on the incoming `Host` header. Never commit real test or live Stripe keys to the repository.
+
+- **`STRIPE_SECRET_KEY`**: Stripe API secret key (`sk_test_...` in test mode, `sk_live_...` in live mode). Required for `POST /api/v1/billing/checkout` and `POST /api/v1/billing/portal`. Never logged or returned in any response.
+- **`STRIPE_WEBHOOK_SECRET`**: Stripe webhook endpoint signing secret (`whsec_...`). Required for `POST /api/v1/billing/webhook`; requests with missing, invalid, or expired (`> 5m`) `Stripe-Signature` headers are rejected with HTTP 400.
+- **`STRIPE_PRICE_PRO_MONTHLY`**: Stripe recurring monthly Price ID (`price_...`) for the Pro $19/mo plan.
+- **`STRIPE_PRICE_PRO_YEARLY`**: Stripe recurring yearly Price ID (`price_...`) for the Pro $190/yr plan.
+
+## Stripe billing setup (test mode and going live)
+
+### 1. Create Pro products and prices in Stripe (Test mode)
+
+1. Open the Stripe Dashboard in **Test mode** and create a product named **mcpgate Cloud Pro**.
+2. Add two recurring prices to that product:
+   - **$19 USD / month** → copy its Price ID into `STRIPE_PRICE_PRO_MONTHLY`.
+   - **$190 USD / year** → copy its Price ID into `STRIPE_PRICE_PRO_YEARLY`.
+3. Enable the **Stripe Customer Portal** under **Settings → Billing → Customer portal** (Test mode) so Pro subscribers can manage or cancel their subscription from `/dashboard`.
+
+### 2. Configure the webhook endpoint
+
+Point a Stripe webhook endpoint at:
+
+```text
+POST https://<your-host>/api/v1/billing/webhook
+```
+
+Subscribe to these three events:
+
+- `checkout.session.completed` (upgrades account to `pro`, stores `stripe_customer_id` and `stripe_subscription_id`)
+- `customer.subscription.updated` (`active` / `trialing` → `pro`; `canceled` / `unpaid` / `past_due` / `incomplete_expired` / `paused` → `free`)
+- `customer.subscription.deleted` (reverts account to `free`)
+
+Copy the endpoint's signing secret (`whsec_...`) into `STRIPE_WEBHOOK_SECRET`. Webhook handling is idempotent: delivering the same event multiple times results in the same plan state.
+
+### 3. Local test-mode walkthrough with Stripe CLI
+
+1. Start the Stripe CLI webhook forwarder:
+
+```bash
+stripe listen --forward-to http://127.0.0.1:8081/api/v1/billing/webhook
+```
+
+2. Export the printed `whsec_...` along with your test secret key and test Price IDs when starting `cmd/cloud`:
+
+```bash
+STRIPE_SECRET_KEY="sk_test_<your-test-key>" \
+STRIPE_WEBHOOK_SECRET="whsec_<from-stripe-listen>" \
+STRIPE_PRICE_PRO_MONTHLY="price_<test-monthly-id>" \
+STRIPE_PRICE_PRO_YEARLY="price_<test-yearly-id>" \
+./cloud -db /tmp/tenants.db -addr :8081
+```
+
+3. Sign in to `/dashboard` and click **Upgrade to Pro ($19/mo)** (or **Upgrade to Pro ($190/yr)**).
+4. Complete Stripe Checkout using Stripe's test card `4242 4242 4242 4242` with any future expiration date and 3-digit CVC.
+5. Stripe redirects back to `/dashboard?billing=success` and delivers `checkout.session.completed` via `stripe listen`. Reload `/dashboard` to confirm the badge shows **Pro plan**, quota is `250,000`, server cap is `20`, and API key cap is `10`.
+6. Click **Manage subscription** to open the Stripe Billing Portal and cancel the subscription (or trigger cancellation in the Stripe Dashboard). Once `customer.subscription.deleted` arrives, the account returns to **Free plan** (`10,000` quota, `5` servers, `3` keys).
+
+### 4. Going live on Fly.io
+
+No code changes are required to switch from test mode to live mode:
+
+1. Recreate the **mcpgate Cloud Pro** product and `$19/mo` + `$190/yr` prices in Stripe **Live mode**, and enable the live Customer Portal.
+2. Register the live webhook endpoint `https://mcpgate-cloud.fly.dev/api/v1/billing/webhook` for `checkout.session.completed`, `customer.subscription.updated`, and `customer.subscription.deleted`.
+3. Set the four live secrets in Fly (never commit values):
+
+```bash
+flyctl secrets set \
+  STRIPE_SECRET_KEY="sk_live_<live-secret-key>" \
+  STRIPE_WEBHOOK_SECRET="whsec_<live-webhook-secret>" \
+  STRIPE_PRICE_PRO_MONTHLY="price_<live-monthly-id>" \
+  STRIPE_PRICE_PRO_YEARLY="price_<live-yearly-id>"
+```
+
+Fly restarts the Machine with the live secrets and billing switches immediately to live mode. Team remains non-purchasable until explicitly enabled in code.
 
 ## Operator metrics (cloud mode)
 

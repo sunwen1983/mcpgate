@@ -28,7 +28,9 @@ var schema = []string{
 		github_login TEXT NOT NULL,
 		avatar_url TEXT NOT NULL DEFAULT '',
 		created_at TEXT NOT NULL,
-		plan TEXT NOT NULL DEFAULT 'free'
+		plan TEXT NOT NULL DEFAULT 'free',
+		stripe_customer_id TEXT NOT NULL DEFAULT '',
+		stripe_subscription_id TEXT NOT NULL DEFAULT ''
 	)`,
 	`CREATE TABLE IF NOT EXISTS api_keys(
 		id TEXT PRIMARY KEY,
@@ -205,10 +207,22 @@ func Open(path string, encKey []byte) (*SQLiteStore, error) {
 	}{
 		{"usage_daily", "http_5xx", "INTEGER NOT NULL DEFAULT 0"},
 		{"key_usage_daily", "http_5xx", "INTEGER NOT NULL DEFAULT 0"},
+		{"users", "plan", "TEXT NOT NULL DEFAULT 'free'"},
+		{"users", "stripe_customer_id", "TEXT NOT NULL DEFAULT ''"},
+		{"users", "stripe_subscription_id", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(db, col.table, col.name, col.def); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("cloud: migrate %s.%s: %w", col.table, col.name, err)
+		}
+	}
+	// Post-migration indexes referencing columns added via ensureColumn.
+	for _, stmt := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_users_stripe_customer ON users(stripe_customer_id)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("cloud: post-migrate index: %w", err)
 		}
 	}
 	return s, nil
@@ -288,7 +302,7 @@ func (s *SQLiteStore) CreateUser(ctx context.Context, githubID int64, login, ava
 func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 	var u User
 	var created string
-	if err := row.Scan(&u.ID, &u.GitHubID, &u.GitHubLogin, &u.AvatarURL, &created, &u.Plan); err != nil {
+	if err := row.Scan(&u.ID, &u.GitHubID, &u.GitHubLogin, &u.AvatarURL, &created, &u.Plan, &u.StripeCustomerID, &u.StripeSubscriptionID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -297,6 +311,9 @@ func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 	t, err := parseTime(created)
 	if err != nil {
 		return nil, err
+	}
+	if u.Plan == "" {
+		u.Plan = PlanFree
 	}
 	u.CreatedAt = t
 	return &u, nil
@@ -314,22 +331,83 @@ func (s *SQLiteStore) UpsertUser(ctx context.Context, githubID int64, login, ava
 		 ON CONFLICT(github_id) DO UPDATE SET
 		   github_login = excluded.github_login,
 		   avatar_url = excluded.avatar_url`,
-		id, githubID, login, avatarURL, formatTime(now), "free")
+		id, githubID, login, avatarURL, formatTime(now), PlanFree)
 	if err != nil {
 		return nil, err
 	}
 	return scanUser(s.db.QueryRowContext(ctx,
-		`SELECT id, github_id, github_login, avatar_url, created_at, plan FROM users WHERE github_id = ?`, githubID))
+		`SELECT id, github_id, github_login, avatar_url, created_at, plan, stripe_customer_id, stripe_subscription_id FROM users WHERE github_id = ?`, githubID))
 }
 
 func (s *SQLiteStore) UserByID(ctx context.Context, id string) (*User, error) {
 	return scanUser(s.db.QueryRowContext(ctx,
-		`SELECT id, github_id, github_login, avatar_url, created_at, plan FROM users WHERE id = ?`, id))
+		`SELECT id, github_id, github_login, avatar_url, created_at, plan, stripe_customer_id, stripe_subscription_id FROM users WHERE id = ?`, id))
+}
+
+func (s *SQLiteStore) UserByStripeCustomerID(ctx context.Context, customerID string) (*User, error) {
+	if customerID == "" {
+		return nil, ErrNotFound
+	}
+	return scanUser(s.db.QueryRowContext(ctx,
+		`SELECT id, github_id, github_login, avatar_url, created_at, plan, stripe_customer_id, stripe_subscription_id FROM users WHERE stripe_customer_id = ?`, customerID))
+}
+
+func requireRowsAffected(res sql.Result) error {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *SQLiteStore) UpdateUserPlan(ctx context.Context, userID, plan string) error {
+	if !ValidPlan(plan) {
+		return ErrInvalidPlan
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE users SET plan = ? WHERE id = ?`, plan, userID)
+	if err != nil {
+		return err
+	}
+	return requireRowsAffected(res)
+}
+
+func (s *SQLiteStore) SetUserStripeCustomerID(ctx context.Context, userID, customerID string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE users SET stripe_customer_id = ? WHERE id = ?`, customerID, userID)
+	if err != nil {
+		return err
+	}
+	return requireRowsAffected(res)
+}
+
+func (s *SQLiteStore) SetUserStripeSubscription(ctx context.Context, userID, customerID, subscriptionID, plan string) error {
+	if !ValidPlan(plan) {
+		return ErrInvalidPlan
+	}
+	var (
+		res sql.Result
+		err error
+	)
+	if customerID != "" {
+		res, err = s.db.ExecContext(ctx,
+			`UPDATE users SET plan = ?, stripe_customer_id = ?, stripe_subscription_id = ? WHERE id = ?`,
+			plan, customerID, subscriptionID, userID)
+	} else {
+		res, err = s.db.ExecContext(ctx,
+			`UPDATE users SET plan = ?, stripe_subscription_id = ? WHERE id = ?`,
+			plan, subscriptionID, userID)
+	}
+	if err != nil {
+		return err
+	}
+	return requireRowsAffected(res)
 }
 
 func (s *SQLiteStore) AllUsers(ctx context.Context) ([]*User, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, github_id, github_login, avatar_url, created_at, plan
+		`SELECT id, github_id, github_login, avatar_url, created_at, plan, stripe_customer_id, stripe_subscription_id
 		 FROM users ORDER BY created_at ASC, id ASC`)
 	if err != nil {
 		return nil, err
@@ -347,11 +425,19 @@ func (s *SQLiteStore) AllUsers(ctx context.Context) ([]*User, error) {
 }
 
 func (s *SQLiteStore) CreateAPIKey(ctx context.Context, userID, name string) (string, *APIKey, error) {
+	var plan string
+	if err := s.db.QueryRowContext(ctx, `SELECT plan FROM users WHERE id = ?`, userID).Scan(&plan); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil, ErrNotFound
+		}
+		return "", nil, err
+	}
+	spec := PlanFor(plan)
 	var count int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM api_keys WHERE user_id = ?`, userID).Scan(&count); err != nil {
 		return "", nil, err
 	}
-	if count >= MaxKeysPerUser {
+	if count >= spec.MaxKeys {
 		return "", nil, ErrTooManyKeys
 	}
 	plain, err := GenerateAPIKey()
@@ -366,7 +452,7 @@ func (s *SQLiteStore) CreateAPIKey(ctx context.Context, userID, name string) (st
 	k := &APIKey{
 		ID: id, UserID: userID, Name: name,
 		KeyHash: HashAPIKey(plain), KeyPrefix: KeyPrefix(plain),
-		Scopes: "", RateRPS: 10, RateBurst: 20, CreatedAt: now,
+		Scopes: "", RateRPS: spec.RateRPS, RateBurst: spec.RateBurst, CreatedAt: now,
 	}
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO api_keys(id, user_id, name, key_hash, key_prefix, scopes, rate_rps, rate_burst, created_at)
@@ -470,11 +556,19 @@ func (s *SQLiteStore) CreateServer(ctx context.Context, userID string, srv *Serv
 	if srv.Name == "" || srv.URL == "" {
 		return nil, errServerNameURLRequired
 	}
+	var plan string
+	if err := s.db.QueryRowContext(ctx, `SELECT plan FROM users WHERE id = ?`, userID).Scan(&plan); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	spec := PlanFor(plan)
 	var count int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM servers WHERE user_id = ?`, userID).Scan(&count); err != nil {
 		return nil, err
 	}
-	if count >= MaxServersPerUser {
+	if count >= spec.MaxServers {
 		return nil, ErrTooManyServers
 	}
 	tokenEnc, err := Encrypt(s.encKey, []byte(srv.AuthToken))

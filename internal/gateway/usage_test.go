@@ -36,12 +36,12 @@ func TestUsageRecorderMonthRollover(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		rec.record("u1", "s1", "k1", "tools/call", false, http.StatusOK, time.Millisecond, dec)
 	}
-	over := rec.checkQuota(ctx, "u1", dec)
+	over := rec.checkQuota(ctx, "u1", 10_000, dec)
 	if over {
 		t.Fatal("5 calls in December is over quota")
 	}
 	rec.record("u1", "s1", "k1", "tools/call", false, http.StatusOK, time.Millisecond, jan)
-	over = rec.checkQuota(ctx, "u1", jan)
+	over = rec.checkQuota(ctx, "u1", 10_000, jan)
 	if over {
 		t.Fatal("1 call in January is over quota")
 	}
@@ -71,24 +71,25 @@ func TestUsageRecorderQuotaBoundary(t *testing.T) {
 	ctx := context.Background()
 	store := testRecorderStore(t)
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
-	if err := store.RecordUsage(ctx, "u1", "s1", now, cloud.FreeTierMonthlyQuota, 0, 0, 0); err != nil {
+	const freeQuota int64 = 10_000
+	if err := store.RecordUsage(ctx, "u1", "s1", now, int(freeQuota), 0, 0, 0); err != nil {
 		t.Fatalf("RecordUsage: %v", err)
 	}
 	rec := newUsageRecorder(store, testRecorderLogger(), -1, -1)
-	over := rec.checkQuota(ctx, "u1", now)
+	over := rec.checkQuota(ctx, "u1", freeQuota, now)
 	if !over {
 		t.Fatal("10,000 calls is not over quota")
 	}
 	// One under the cap is fine, and the next recorded call tips it over.
-	if err := store.RecordUsage(ctx, "u2", "s1", now, cloud.FreeTierMonthlyQuota-1, 0, 0, 0); err != nil {
+	if err := store.RecordUsage(ctx, "u2", "s1", now, int(freeQuota-1), 0, 0, 0); err != nil {
 		t.Fatalf("RecordUsage: %v", err)
 	}
-	over = rec.checkQuota(ctx, "u2", now)
+	over = rec.checkQuota(ctx, "u2", freeQuota, now)
 	if over {
 		t.Fatal("9,999 calls is over quota")
 	}
 	rec.record("u2", "s1", "k2", "tools/call", false, http.StatusOK, time.Millisecond, now)
-	over = rec.checkQuota(ctx, "u2", now)
+	over = rec.checkQuota(ctx, "u2", freeQuota, now)
 	if !over {
 		t.Fatal("10,000 calls after one more recorded call is not over quota")
 	}
@@ -228,7 +229,7 @@ func TestUsageRecorderListCallsDoNotCount(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		rec.record("u1", "s1", "k1", "tools/list", false, http.StatusOK, time.Millisecond, now)
 	}
-	over := rec.checkQuota(ctx, "u1", now)
+	over := rec.checkQuota(ctx, "u1", 10_000, now)
 	if over {
 		t.Fatal("tools/list calls are over quota")
 	}
