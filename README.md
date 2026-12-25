@@ -55,16 +55,19 @@ per-key rate limits, circuit breakers, and usage metering as the
 self-hosted gateway, with a dashboard for usage, server health, and
 alerts. Remote servers only: Cloud can't spawn your stdio processes.
 
-The free tier is the only tier right now: 10,000 `tools/call` per user per
-month (`tools/list` doesn't count against it; a served call counts even
-if it errors or is answered from cache, while a call refused before
-serving — bad key, rate limit, open circuit breaker — doesn't), up to
-5 servers and 3 API keys per user, 10 requests/second per key. There is
-no billing and no paid plan yet. The exact counting rules are in
+The free tier gives you 10,000 `tools/call` per user per month
+(`tools/list` doesn't count against it; a served call counts even if it
+errors or is answered from cache, while a call refused before serving —
+bad key, rate limit, open circuit breaker — doesn't), up to 5 servers
+and 3 API keys per user, 10 requests/second per key. A Pro plan
+($19/month or $190/year: 250,000 calls/month, 20 servers, 10 API keys,
+50 requests/second per key) is implemented with Stripe checkout and
+shown on the dashboard; paid checkout goes live once billing is
+configured on the hosted deployment. The exact counting rules are in
 [docs/cloud.md](docs/cloud.md#usage-metering-what-counts-against-the-quota).
 
 Honest status: Cloud is an early M1 running on a single small machine
-with SQLite storage, and tenant data can be lost on a redeploy. Use it to
+with SQLite storage on a persistent volume. Use it to
 try the gateway against your real servers; for production traffic you
 can't afford to lose, self-host (below) — that's still the production
 path. Details in [docs/cloud.md](docs/cloud.md).
