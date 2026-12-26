@@ -300,37 +300,40 @@ is tenants hitting their monthly cap, not an outage.
 
 ## Deploy status
 
-Cloud M1 Slice 5 deployed the control plane + gateway to fly.io as one
-Machine (app `mcpgate-cloud`, `https://mcpgate-cloud.fly.dev`, region `sjc`,
-shared-cpu-1x 256MB, no volume — SQLite lives on the Machine rootfs; loss on
-redeploy is accepted and disclosed for M1). The image is built from
-`Dockerfile.cloud` (no local Docker in the build VM; see the Slice 5 notes
-below) and the Machine runs `deploy/entrypoint.sh`: loopback-only echo
-backend on `127.0.0.1:9000`, cloud-mode gateway on `:8080`, control plane
-on `:8081`.
+mcpgate Cloud runs on fly.io as one Machine (app `mcpgate-cloud`,
+`https://mcpgate-cloud.fly.dev`, region `sjc`, shared-cpu-1x 256MB).
+SQLite lives on the Fly volume `mcpgate_data` mounted at `/data`
+(`MGK_DB_PATH=/data/tenants.db`, see `fly.toml`), so accounts, servers,
+API keys, and usage survive redeploys — verified by deploying twice and
+confirming the data was intact. The image is built from
+`Dockerfile.cloud` and the Machine runs `deploy/entrypoint.sh`:
+loopback-only echo backend on `127.0.0.1:9000`, cloud-mode gateway on
+`:8080`, control plane on `:8081` (which proxies `/mcp/*` to the
+gateway, so tenant URLs need no port).
+
+GitHub OAuth sign-in is live: sign in at `/login`, and the dashboard
+shows usage/quota, servers, API keys, and alerts. Metering is verified
+end to end (a served `tools/call` increments usage and quota;
+`tools/list` does not count).
 
 Secrets set (names only, never values): `MGK_ENC_KEY`,
-`MGK_OPERATOR_KEY`, `MGK_OPERATOR_GITHUB_IDS=44888483`,
+`MGK_OPERATOR_KEY`, `MGK_OPERATOR_GITHUB_IDS` (operator allowlist),
 `MGK_OAUTH_CALLBACK_URL=https://mcpgate-cloud.fly.dev/auth/github/callback`,
 `MGK_TENANT_RELOAD_SECRET` (shared by gateway + control plane for the
 `POST /admin/tenants/reload` poke, header `X-Tenant-Reload-Secret`).
-GitHub OAuth app NOT registered yet, so the control plane fails closed:
-`/login` returns 503 until the owner registers the app with callback URL
-`https://mcpgate-cloud.fly.dev/auth/github/callback`.
 
-Slice 5 build note: this VM cannot reach flyctl's remote builders (Depot
-and classic WireGuard both fail the TLS handshake on their dialers), so the
-image was assembled without Docker (alpine:3.21 base pulled from Docker Hub
-+ app layer with the three static binaries, entrypoint, gateway config, and
-the CA bundle) and pushed to `registry.fly.io/mcpgate-cloud:<tag>`, then
-deployed with `flyctl deploy --image`. Spend after deploy: $0, inside the
-$5/mo free allowance; one Machine.
+Merged to `main` but not yet deployed to the hosted Machine: the
+dashboard quickstart and the plan table with Stripe test-mode billing
+(Free / Pro / Team above). Billing stays disabled — plans display with
+"Billing not yet enabled" and no checkout — until the `STRIPE_*`
+environment variables are set on the deployment; see the billing
+section above for the go-live steps.
 
-The following manual acceptance checks from [dashboards-alerting-spec.md](dashboards-alerting-spec.md) (§7 Slice D18) remain **to do** (they need the OAuth app + a real webhook):
+Manual acceptance checks from
+[dashboards-alerting-spec.md](dashboards-alerting-spec.md) (§7 Slice
+D18) still **to do**:
 
-1. Verify `fly.toml` maps no public port to the gateway's `/admin/tenants/health` beyond what `:8080` already exposes, and confirm a request from outside the Machine to `/admin/tenants/health` returns HTTP 403 (loopback check).
-2. Send a live `POST /api/v1/alert-channel/test` to a real Slack or Discord webhook and confirm delivery.
-3. Verify `GET /operator` loads for the allowlisted GitHub account (`44888483`) and returns HTTP 404 for a second, non-allowlisted GitHub account.
-4. Force a `quota_80` alert on a test tenant and verify it appears in `/dashboard` and arrives at the configured webhook within 2 evaluator ticks.
-5. Restart the Machine and confirm no duplicate alert notifications are sent.
-6. Confirm the deployment remains one fly.io Machine at zero spend.
+1. Send a live `POST /api/v1/alert-channel/test` to a real Slack or Discord webhook and confirm delivery.
+2. Verify `GET /operator` loads for the allowlisted GitHub account and returns HTTP 404 for a second, non-allowlisted GitHub account.
+3. Force a `quota_80` alert on a test tenant and verify it appears in `/dashboard` and arrives at the configured webhook within 2 evaluator ticks.
+4. Restart the Machine and confirm no duplicate alert notifications are sent.
