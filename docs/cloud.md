@@ -112,7 +112,7 @@ MGK_OPERATOR_WEBHOOK_FORMAT="slack" \
 
 ## Environment variables
 
-All cloud control-plane environment variables are read with `os.Getenv` at startup. Variables marked **shared with `mcpgate -cloud`** must be set to the same value in both processes.
+All cloud control-plane environment variables are read with `os.Getenv` at startup, except `MGK_DB_PATH`, which the deploy entrypoint reads. Variables marked **shared with `mcpgate -cloud`** must be set to the same value in both processes.
 
 ### `MGK_ENC_KEY`
 
@@ -196,6 +196,13 @@ All cloud control-plane environment variables are read with `os.Getenv` at start
 - **When unset:** Disables operator session authentication (fail closed). `GET /operator` returns HTTP 404 for all users, and GitHub sessions cannot access `/api/v1/operator/*`.
 - **When wrong:** Non-numeric or non-positive entries are ignored with a `WARN` log (`ignoring invalid MGK_OPERATOR_GITHUB_IDS entry`). If an operator's GitHub ID is missing or mistyped, their signed-in session receives HTTP 404 on `/operator` and HTTP 401 on `/api/v1/operator/*`.
 - **Security:** Numeric GitHub IDs are not secrets, but configuring the allowlist strictly via environment variable keeps it out of the database and uneditable from any UI.
+
+### `MGK_DB_PATH`
+
+- **Required:** optional (deploy entrypoint only; the Go binaries take the path as a flag instead — `mcpgate -cloud <path>` and `cloud -db <path>`).
+- **Format:** Filesystem path to the shared SQLite tenant store.
+- **Purpose:** `deploy/entrypoint.sh` reads it once and passes the same path to both processes, so the gateway and control plane always open the same database. The hosted deployment sets it to `/data/tenants.db` on the Fly volume (see `fly.toml`).
+- **When unset:** Defaults to `/data/tenants.db`. Point it at a persistent volume in production — on an ephemeral filesystem, accounts, servers, API keys, and usage are lost on redeploy.
 
 ### Stripe billing environment variables
 
