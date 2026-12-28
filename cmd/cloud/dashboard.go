@@ -545,51 +545,462 @@ function copySnippet(id, btn) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>mcpgate Cloud</title>
+<title>mcpgate Cloud — Hosted MCP Gateway</title>
 <style>
-  body { font-family: system-ui, -apple-system, sans-serif; max-width: 780px; margin: 3rem auto; padding: 0 1rem; color: #111; line-height: 1.5; }
-  h1 { margin-bottom: 0.5rem; }
-  .lead { font-size: 1.05rem; color: #333; margin-top: 0; }
-  .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; margin: 1.5rem 0 2.5rem; }
-  a.btn { display: inline-block; background: #111; color: #fff; text-decoration: none; padding: 0.65rem 1.2rem; border-radius: 6px; font-weight: 600; }
-  a.btn-secondary { display: inline-block; background: #fff; color: #111; text-decoration: none; padding: 0.65rem 1.2rem; border-radius: 6px; font-weight: 600; border: 1px solid #ccc; }
-  section { margin-bottom: 2rem; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 1rem; margin-top: 1rem; }
-  .card { border: 1px solid #ddd; border-radius: 6px; padding: 1rem; }
-  .card h3 { margin: 0 0 0.35rem; }
-  .price { font-size: 1.25rem; font-weight: 700; margin-bottom: 0.5rem; }
-  .quota { margin-bottom: 0.4rem; }
-  .muted { color: #555; font-size: 0.85rem; }
-  .plan-status { margin-top: 0.5rem; }
-  code { background: #f4f4f6; padding: 0.1rem 0.3rem; border-radius: 4px; font-size: 0.86rem; }
-  footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid #ddd; font-size: 0.85rem; color: #555; }
+  :root {
+    --bg: #0a0a0f;
+    --bg-elevated: #11131c;
+    --bg-code: #0d0f17;
+    --border: #202436;
+    --border-strong: #2d334c;
+    --text: #f1f5f9;
+    --text-secondary: #cbd5e1;
+    --text-muted: #94a3b8;
+    --accent: #22d3ee;
+    --accent-hover: #67e8f9;
+    --accent-ink: #041017;
+    --accent-soft: rgba(34, 211, 238, 0.1);
+    --accent-border: rgba(34, 211, 238, 0.42);
+    --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html { background: var(--bg); color-scheme: dark; }
+  body {
+    margin: 0;
+    font-family: var(--font-sans);
+    background:
+      radial-gradient(900px 420px at 50% -120px, rgba(34, 211, 238, 0.11), transparent 70%),
+      var(--bg);
+    color: var(--text);
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { color: var(--accent-hover); }
+  a:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+    border-radius: 6px;
+  }
+  code, pre { font-family: var(--font-mono); }
+  code {
+    background: rgba(148, 163, 184, 0.12);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    color: var(--text);
+    padding: 0.1rem 0.35rem;
+    border-radius: 4px;
+    font-size: 0.86em;
+  }
+  .container {
+    max-width: 1040px;
+    margin: 0 auto;
+    padding: 0 1.5rem;
+  }
+  .site-header {
+    border-bottom: 1px solid var(--border);
+    background: rgba(10, 10, 15, 0.82);
+  }
+  .site-header-inner {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    padding: 1rem 0;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.55rem;
+    color: var(--text);
+    font-weight: 700;
+    font-size: 1rem;
+    letter-spacing: -0.015em;
+  }
+  .brand:hover { color: var(--text); }
+  .brand-mark {
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    background: var(--accent);
+    box-shadow: 0 0 12px rgba(34, 211, 238, 0.65);
+  }
+  .nav-links {
+    display: flex;
+    align-items: center;
+    gap: 1.25rem;
+    font-size: 0.9rem;
+  }
+  .nav-links a { color: var(--text-muted); font-weight: 500; }
+  .nav-links a:hover { color: var(--text); }
+  .nav-links a.nav-signin { color: var(--accent); }
+  .nav-links a.nav-signin:hover { color: var(--accent-hover); }
+
+  .hero {
+    padding: 4.5rem 0 3.25rem;
+    max-width: 760px;
+  }
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    padding: 0.25rem 0.65rem;
+    border-radius: 999px;
+    margin-bottom: 1.25rem;
+  }
+  h1 {
+    margin: 0 0 1.1rem;
+    font-size: clamp(2.1rem, 4.8vw, 3.25rem);
+    line-height: 1.1;
+    letter-spacing: -0.03em;
+    font-weight: 750;
+    color: var(--text);
+  }
+  .lead {
+    margin: 0;
+    font-size: 1.12rem;
+    line-height: 1.65;
+    color: var(--text-secondary);
+    max-width: 64ch;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.85rem;
+    margin-top: 2rem;
+  }
+  a.btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    padding: 0.75rem 1.35rem;
+    border-radius: 8px;
+    font-weight: 600;
+    font-size: 0.96rem;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  }
+  a.btn-primary {
+    background: var(--accent);
+    color: var(--accent-ink);
+    border: 1px solid var(--accent);
+  }
+  a.btn-primary:hover {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+    color: var(--accent-ink);
+  }
+  a.btn-secondary {
+    background: var(--bg-elevated);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+  }
+  a.btn-secondary:hover {
+    border-color: var(--accent-border);
+    color: var(--accent-hover);
+  }
+
+  .section {
+    padding: 2.75rem 0;
+    border-top: 1px solid var(--border);
+  }
+  .section-head {
+    margin-bottom: 1.5rem;
+  }
+  h2 {
+    margin: 0 0 0.4rem;
+    font-size: 1.55rem;
+    letter-spacing: -0.02em;
+    color: var(--text);
+  }
+  .section-sub {
+    margin: 0;
+    color: var(--text-muted);
+    font-size: 0.96rem;
+  }
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1.15rem;
+  }
+  .card {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 1.35rem;
+    display: flex;
+    flex-direction: column;
+  }
+  .card h3 {
+    margin: 0 0 0.55rem;
+    font-size: 1.08rem;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+  .feature-tag {
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    color: var(--accent);
+    margin-bottom: 0.55rem;
+  }
+  .feature-card p {
+    margin: 0;
+    color: var(--text-secondary);
+    font-size: 0.94rem;
+  }
+  .code-panel {
+    background: var(--bg-code);
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  .code-panel-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    padding: 0.7rem 1.1rem;
+    border-bottom: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.02);
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    color: var(--text-muted);
+  }
+  .code-panel-label { color: var(--accent); }
+  .code-panel pre {
+    margin: 0;
+    padding: 1.2rem 1.25rem;
+    overflow-x: auto;
+    font-size: 0.86rem;
+    line-height: 1.65;
+    color: var(--text);
+  }
+  .code-panel pre code {
+    background: none;
+    border: none;
+    padding: 0;
+    font-size: inherit;
+    color: inherit;
+  }
+  .code-comment { color: var(--text-muted); }
+  .plan-card {
+    gap: 0.9rem;
+  }
+  .plan-featured {
+    border-color: var(--accent-border);
+    background: linear-gradient(180deg, rgba(34, 211, 238, 0.08) 0%, var(--bg-elevated) 44%);
+    box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.16), 0 16px 36px rgba(0, 0, 0, 0.45);
+  }
+  .plan-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  .plan-head h3 { margin: 0; }
+  .plan-badge {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    padding: 0.2rem 0.55rem;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .plan-badge-accent {
+    color: var(--accent);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+  }
+  .plan-badge-muted {
+    color: var(--text-muted);
+    background: rgba(148, 163, 184, 0.1);
+    border: 1px solid var(--border-strong);
+  }
+  .price-row {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+  .price {
+    font-size: 1.85rem;
+    font-weight: 750;
+    letter-spacing: -0.03em;
+    line-height: 1.1;
+    color: var(--text);
+  }
+  .plan-specs {
+    list-style: none;
+    margin: 0;
+    padding: 0.9rem 0 0;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    font-size: 0.9rem;
+    color: var(--text-secondary);
+  }
+  .plan-specs li {
+    display: flex;
+    align-items: baseline;
+    gap: 0.45rem;
+  }
+  .plan-specs li::before {
+    content: "";
+    width: 5px;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--accent);
+    flex: none;
+    transform: translateY(-2px);
+  }
+  .muted { color: var(--text-muted); font-size: 0.88rem; }
+  .plan-footer { margin-top: auto; padding-top: 0.75rem; }
+  .plan-cta { width: 100%; }
+  .plan-status { margin: 0; font-size: 0.85rem; line-height: 1.5; }
+
+  footer {
+    margin-top: 2rem;
+    padding: 1.75rem 0 3rem;
+    border-top: 1px solid var(--border);
+    font-size: 0.86rem;
+    color: var(--text-muted);
+  }
+  footer p { margin: 0; max-width: 82ch; }
+
+  @media (max-width: 720px) {
+    .container { padding: 0 1rem; }
+    .site-header-inner { flex-wrap: wrap; }
+    .nav-links { gap: 0.9rem; }
+    .hero { padding: 3rem 0 2.25rem; }
+    .cards { grid-template-columns: 1fr; }
+    .actions { flex-direction: column; align-items: stretch; }
+    a.btn { width: 100%; }
+  }
 </style>
 </head>
 <body>
-  <h1>mcpgate Cloud</h1>
-  <p class="lead">The MCP gateway with scoped tokens and per-tool policy. Register remote MCP servers, issue least-privilege API keys, and see exactly what your agents call.</p>
-  <div class="actions">
-    <a class="btn" href="/auth/github/login">Sign in with GitHub</a>
-    <a class="btn-secondary" href="{{.QuickstartDocURL}}">Quickstart</a>
-  </div>
-  <section id="pricing">
-    <h2>Pricing</h2>
-    <p class="muted">Hard monthly caps with no overage billing.</p>
-    <div class="cards">
-      {{range .Plans}}
-      <div class="card">
-        <h3>{{.Name}}</h3>
-        <div class="price">{{.MonthlyPriceText}}{{if .YearlyPriceText}} <span class="muted">({{.YearlyPriceText}})</span>{{end}}</div>
-        <div class="quota"><strong>{{.QuotaText}}</strong> <code>tools/call</code></div>
-        <div class="muted">{{.MaxServers}} servers &middot; {{.MaxKeys}} API keys &middot; {{.RateLimitText}}</div>
-        {{if .ListedNotSold}}
-        <div class="muted plan-status">Coming soon &mdash; contact / waitlist (not yet available for self-serve)</div>
+  <header class="site-header">
+    <div class="container">
+      <div class="site-header-inner">
+        <a class="brand" href="/login"><span class="brand-mark" aria-hidden="true"></span>mcpgate Cloud</a>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="#features">Features</a>
+          <a href="#example">Example</a>
+          <a href="#pricing">Pricing</a>
+          <a class="nav-signin" href="/auth/github/login">Sign in</a>
+        </nav>
+      </div>
+    </div>
+  </header>
+  <main class="container">
+    <section class="hero">
+      <div class="eyebrow">mcpgate Cloud &middot; Hosted MCP Gateway</div>
+      <h1>Auth, policy, and metering for your MCP servers.</h1>
+      <p class="lead">The MCP gateway with scoped tokens and per-tool policy. Register remote MCP servers, issue least-privilege API keys, and see exactly what your agents call.</p>
+      <div class="actions">
+        <a class="btn btn-primary" href="/auth/github/login">Sign in with GitHub</a>
+        <a class="btn btn-secondary" href="{{.QuickstartDocURL}}">Quickstart</a>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <div class="section-head">
+        <h2>Core controls at the gateway</h2>
+        <p class="section-sub">Enforce auth, policy, and quotas in deterministic infrastructure without modifying your MCP servers.</p>
+      </div>
+      <div class="cards">
+        <article class="card feature-card">
+          <div class="feature-tag">01 / AUTH</div>
+          <h3>Scoped tokens</h3>
+          <p>Mint named API keys per client or agent&mdash;shown once at creation, hashed at rest, with instant roll and revoke.</p>
+        </article>
+        <article class="card feature-card">
+          <div class="feature-tag">02 / POLICY</div>
+          <h3>Per-tool policy</h3>
+          <p>Control which tools agents can list and call with per-server allow-lists, per-key rate limits, and circuit breakers enforced in the gateway.</p>
+        </article>
+        <article class="card feature-card">
+          <div class="feature-tag">03 / METERING</div>
+          <h3>Usage metering</h3>
+          <p>Track <code>tools/call</code> volume, errors, and latency per server alongside per-key traffic, with hard monthly caps and zero overage billing.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="example" class="section">
+      <div class="section-head">
+        <h2>Call any registered MCP server in one request</h2>
+        <p class="section-sub">Point any MCP client at your gateway endpoint with <code>X-API-Key</code> or <code>Authorization: Bearer</code>.</p>
+      </div>
+      <div class="code-panel">
+        <div class="code-panel-bar">
+          <span class="code-panel-label">POST /mcp/&lt;user-id&gt;/&lt;server-name&gt;</span>
+          <span>Streamable HTTP &middot; JSON-RPC 2.0</span>
+        </div>
+        <pre><code><span class="code-comment"># List tools (unmetered)</span>
+curl -X POST {{.QuickstartURL}} \
+  -H 'Content-Type: application/json' \
+  -H 'X-API-Key: &lt;your-api-key&gt;' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+
+<span class="code-comment"># Call a tool (e.g. against demo-echo)</span>
+curl -X POST {{.QuickstartURL}} \
+  -H 'Content-Type: application/json' \
+  -H 'X-API-Key: &lt;your-api-key&gt;' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello"}}}'</code></pre>
+      </div>
+    </section>
+
+    <section id="pricing" class="section">
+      <div class="section-head">
+        <h2>Pricing</h2>
+        <p class="section-sub">Hard monthly caps with no overage billing.</p>
+      </div>
+      <div class="cards">
+        {{range .Plans}}
+        <article class="card plan-card{{if .Featured}} plan-featured{{end}}">
+          <div class="plan-head">
+            <h3>{{.Name}}</h3>
+            {{if .Featured}}
+            <span class="plan-badge plan-badge-accent">Recommended</span>
+            {{else if .ListedNotSold}}
+            <span class="plan-badge plan-badge-muted">Coming soon</span>
+            {{end}}
+          </div>
+          <div class="price-row">
+            <span class="price">{{.MonthlyPriceText}}</span>
+            {{if .YearlyPriceText}}<span class="muted">or {{.YearlyPriceText}}</span>{{end}}
+          </div>
+          <ul class="plan-specs">
+            <li><span><strong>{{.QuotaText}}</strong> <code>tools/call</code></span></li>
+            <li><span>{{.MaxServers}} servers</span></li>
+            <li><span>{{.MaxKeys}} API keys</span></li>
+            <li><span>{{.RateLimitText}}</span></li>
+            <li><span>{{.HistoryLabel}} usage history</span></li>
+          </ul>
+          <div class="plan-footer">
+            {{if .ListedNotSold}}
+            <p class="muted plan-status">Coming soon &mdash; contact / waitlist (not yet available for self-serve)</p>
+            {{else}}
+            <a class="btn {{if .Featured}}btn-primary{{else}}btn-secondary{{end}} plan-cta" href="/auth/github/login">{{.CTALabel}}</a>
+            {{end}}
+          </div>
+        </article>
         {{end}}
       </div>
-      {{end}}
-    </div>
-  </section>
-  <footer><p>{{.Disclosure}}</p></footer>
+    </section>
+  </main>
+  <footer><div class="container"><p>{{.Disclosure}}</p></div></footer>
 </body>
 </html>
 `))
@@ -625,7 +1036,10 @@ type landingPlanView struct {
 	MaxServers       int
 	MaxKeys          int
 	RateLimitText    string
+	HistoryLabel     string
+	Featured         bool
 	ListedNotSold    bool
+	CTALabel         string
 }
 
 func buildLandingPlanViews() []landingPlanView {
@@ -636,6 +1050,13 @@ func buildLandingPlanViews() []landingPlanView {
 		if p.YearlyPriceUSD > 0 {
 			yearlyPriceText = fmt.Sprintf("$%d/yr", p.YearlyPriceUSD)
 		}
+		ctaLabel := ""
+		switch p.ID {
+		case cloud.PlanFree:
+			ctaLabel = "Start free"
+		case cloud.PlanPro:
+			ctaLabel = "Sign in for Pro"
+		}
 		out = append(out, landingPlanView{
 			Name:             p.Name,
 			MonthlyPriceText: fmt.Sprintf("$%d/mo", p.MonthlyPriceUSD),
@@ -644,7 +1065,10 @@ func buildLandingPlanViews() []landingPlanView {
 			MaxServers:       p.MaxServers,
 			MaxKeys:          p.MaxKeys,
 			RateLimitText:    fmt.Sprintf("%.0f rps/key", p.RateRPS),
+			HistoryLabel:     p.HistoryLabel,
+			Featured:         p.ID == cloud.PlanPro,
 			ListedNotSold:    p.MonthlyPriceUSD > 0 && !p.Purchasable,
+			CTALabel:         ctaLabel,
 		})
 	}
 	return out
@@ -658,6 +1082,7 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	var buf bytes.Buffer
 	if err := loginTmpl.Execute(&buf, map[string]any{
 		"Plans":            buildLandingPlanViews(),
+		"QuickstartURL":    buildQuickstartURL(s.publicBaseURL, nil),
 		"QuickstartDocURL": publicQuickstartDocURL,
 		"Disclosure":       sqliteDisclosureText,
 	}); err != nil {
