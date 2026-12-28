@@ -17,6 +17,7 @@ import (
 const (
 	sqliteDisclosureText     = "M1 Beta Notice: Data is stored in a single SQLite database on one persistent volume with no automated backups yet. Volume loss means data loss (you can re-register servers and issue new API keys). Automated backups are planned for M2."
 	defaultQuickstartBaseURL = "https://mcpgate-cloud.fly.dev"
+	publicQuickstartDocURL   = "https://github.com/sunwen1983/mcpgate#quickstart"
 )
 
 var (
@@ -544,17 +545,50 @@ function copySnippet(id, btn) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sign in — mcpgate Cloud</title>
+<title>mcpgate Cloud</title>
 <style>
-  body { font-family: system-ui, -apple-system, sans-serif; max-width: 520px; margin: 4rem auto; padding: 0 1rem; color: #111; line-height: 1.5; }
+  body { font-family: system-ui, -apple-system, sans-serif; max-width: 780px; margin: 3rem auto; padding: 0 1rem; color: #111; line-height: 1.5; }
+  h1 { margin-bottom: 0.5rem; }
+  .lead { font-size: 1.05rem; color: #333; margin-top: 0; }
+  .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; margin: 1.5rem 0 2.5rem; }
   a.btn { display: inline-block; background: #111; color: #fff; text-decoration: none; padding: 0.65rem 1.2rem; border-radius: 6px; font-weight: 600; }
+  a.btn-secondary { display: inline-block; background: #fff; color: #111; text-decoration: none; padding: 0.65rem 1.2rem; border-radius: 6px; font-weight: 600; border: 1px solid #ccc; }
+  section { margin-bottom: 2rem; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 1rem; margin-top: 1rem; }
+  .card { border: 1px solid #ddd; border-radius: 6px; padding: 1rem; }
+  .card h3 { margin: 0 0 0.35rem; }
+  .price { font-size: 1.25rem; font-weight: 700; margin-bottom: 0.5rem; }
+  .quota { margin-bottom: 0.4rem; }
+  .muted { color: #555; font-size: 0.85rem; }
+  .plan-status { margin-top: 0.5rem; }
+  code { background: #f4f4f6; padding: 0.1rem 0.3rem; border-radius: 4px; font-size: 0.86rem; }
   footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid #ddd; font-size: 0.85rem; color: #555; }
 </style>
 </head>
 <body>
   <h1>mcpgate Cloud</h1>
-  <p>Sign in with GitHub to register remote MCP servers, manage API keys, and view usage.</p>
-  <p><a class="btn" href="/auth/github/login">Sign in with GitHub</a></p>
+  <p class="lead">The MCP gateway with scoped tokens and per-tool policy. Register remote MCP servers, issue least-privilege API keys, and see exactly what your agents call.</p>
+  <div class="actions">
+    <a class="btn" href="/auth/github/login">Sign in with GitHub</a>
+    <a class="btn-secondary" href="{{.QuickstartDocURL}}">Quickstart</a>
+  </div>
+  <section id="pricing">
+    <h2>Pricing</h2>
+    <p class="muted">Hard monthly caps with no overage billing.</p>
+    <div class="cards">
+      {{range .Plans}}
+      <div class="card">
+        <h3>{{.Name}}</h3>
+        <div class="price">{{.MonthlyPriceText}}{{if .YearlyPriceText}} <span class="muted">({{.YearlyPriceText}})</span>{{end}}</div>
+        <div class="quota"><strong>{{.QuotaText}}</strong> <code>tools/call</code></div>
+        <div class="muted">{{.MaxServers}} servers &middot; {{.MaxKeys}} API keys &middot; {{.RateLimitText}}</div>
+        {{if .ListedNotSold}}
+        <div class="muted plan-status">Coming soon &mdash; contact / waitlist (not yet available for self-serve)</div>
+        {{end}}
+      </div>
+      {{end}}
+    </div>
+  </section>
   <footer><p>{{.Disclosure}}</p></footer>
 </body>
 </html>
@@ -583,15 +617,56 @@ func (s *Server) renderOAuthUnavailable(w http.ResponseWriter) {
 	_ = oauth503Tmpl.Execute(w, nil)
 }
 
+type landingPlanView struct {
+	Name             string
+	MonthlyPriceText string
+	YearlyPriceText  string
+	QuotaText        string
+	MaxServers       int
+	MaxKeys          int
+	RateLimitText    string
+	ListedNotSold    bool
+}
+
+func buildLandingPlanViews() []landingPlanView {
+	plans := cloud.AllPlans()
+	out := make([]landingPlanView, 0, len(plans))
+	for _, p := range plans {
+		yearlyPriceText := ""
+		if p.YearlyPriceUSD > 0 {
+			yearlyPriceText = fmt.Sprintf("$%d/yr", p.YearlyPriceUSD)
+		}
+		out = append(out, landingPlanView{
+			Name:             p.Name,
+			MonthlyPriceText: fmt.Sprintf("$%d/mo", p.MonthlyPriceUSD),
+			YearlyPriceText:  yearlyPriceText,
+			QuotaText:        formatInt(p.MonthlyCallQuota) + "/mo",
+			MaxServers:       p.MaxServers,
+			MaxKeys:          p.MaxKeys,
+			RateLimitText:    fmt.Sprintf("%.0f rps/key", p.RateRPS),
+			ListedNotSold:    p.MonthlyPriceUSD > 0 && !p.Purchasable,
+		})
+	}
+	return out
+}
+
 func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	if _, _, ok := s.authenticateSession(r); ok {
 		http.Redirect(w, r, "/dashboard", http.StatusFound)
 		return
 	}
+	var buf bytes.Buffer
+	if err := loginTmpl.Execute(&buf, map[string]any{
+		"Plans":            buildLandingPlanViews(),
+		"QuickstartDocURL": publicQuickstartDocURL,
+		"Disclosure":       sqliteDisclosureText,
+	}); err != nil {
+		s.logger.Error("login template render failed", "error", err)
+		http.Error(w, "failed to render page", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = loginTmpl.Execute(w, map[string]any{
-		"Disclosure": sqliteDisclosureText,
-	})
+	_, _ = buf.WriteTo(w)
 }
 
 type quotaCardView struct {
