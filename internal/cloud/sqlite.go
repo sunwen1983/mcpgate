@@ -41,6 +41,9 @@ var schema = []string{
 		scopes TEXT NOT NULL DEFAULT '',
 		rate_rps REAL NOT NULL DEFAULT 10,
 		rate_burst INTEGER NOT NULL DEFAULT 20,
+		allowed_tools TEXT NOT NULL DEFAULT '[]',
+		denied_tools TEXT NOT NULL DEFAULT '[]',
+		confirm_required_tools TEXT NOT NULL DEFAULT '[]',
 		created_at TEXT NOT NULL,
 		last_used_at TEXT,
 		revoked_at TEXT
@@ -154,6 +157,22 @@ var schema = []string{
   last_result TEXT NOT NULL,      -- 'ok' | 'error'
   detail      TEXT NOT NULL DEFAULT ''  -- e.g. 'usage_daily=120 key_usage_daily=40'; never secrets
 )`,
+	`CREATE TABLE IF NOT EXISTS policy_receipts(
+  id         TEXT PRIMARY KEY,
+  seq        INTEGER NOT NULL,
+  user_id    TEXT NOT NULL REFERENCES users(id),
+  key_id     TEXT NOT NULL,
+  server     TEXT NOT NULL DEFAULT '',
+  tool       TEXT NOT NULL,
+  decision   TEXT NOT NULL,
+  rule       TEXT NOT NULL,
+  timestamp  TEXT NOT NULL,
+  prev_hash  TEXT NOT NULL,
+  hash       TEXT NOT NULL,
+  UNIQUE(user_id, seq)
+)`,
+	`CREATE INDEX IF NOT EXISTS idx_policy_receipts_user_seq ON policy_receipts(user_id, seq DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_policy_receipts_user_key_seq ON policy_receipts(user_id, key_id, seq DESC)`,
 }
 
 // SQLiteStore is the Store implementation backed by a SQLite file.
@@ -210,6 +229,9 @@ func Open(path string, encKey []byte) (*SQLiteStore, error) {
 		{"users", "plan", "TEXT NOT NULL DEFAULT 'free'"},
 		{"users", "stripe_customer_id", "TEXT NOT NULL DEFAULT ''"},
 		{"users", "stripe_subscription_id", "TEXT NOT NULL DEFAULT ''"},
+		{"api_keys", "allowed_tools", "TEXT NOT NULL DEFAULT '[]'"},
+		{"api_keys", "denied_tools", "TEXT NOT NULL DEFAULT '[]'"},
+		{"api_keys", "confirm_required_tools", "TEXT NOT NULL DEFAULT '[]'"},
 	} {
 		if err := ensureColumn(db, col.table, col.name, col.def); err != nil {
 			db.Close()
@@ -466,12 +488,22 @@ func (s *SQLiteStore) CreateAPIKey(ctx context.Context, userID, name string) (st
 
 func scanAPIKey(row interface{ Scan(...any) error }) (*APIKey, error) {
 	var k APIKey
+	var allowedJSON, deniedJSON, confirmJSON string
 	var created, lastUsed, revoked sql.NullString
 	if err := row.Scan(&k.ID, &k.UserID, &k.Name, &k.KeyHash, &k.KeyPrefix, &k.Scopes,
-		&k.RateRPS, &k.RateBurst, &created, &lastUsed, &revoked); err != nil {
+		&k.RateRPS, &k.RateBurst, &allowedJSON, &deniedJSON, &confirmJSON, &created, &lastUsed, &revoked); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
+		return nil, err
+	}
+	if err := unmarshalStringSlice(allowedJSON, &k.Policy.AllowedTools); err != nil {
+		return nil, err
+	}
+	if err := unmarshalStringSlice(deniedJSON, &k.Policy.DeniedTools); err != nil {
+		return nil, err
+	}
+	if err := unmarshalStringSlice(confirmJSON, &k.Policy.ConfirmRequiredTools); err != nil {
 		return nil, err
 	}
 	t, err := parseTime(created.String)
@@ -496,9 +528,39 @@ func scanAPIKey(row interface{ Scan(...any) error }) (*APIKey, error) {
 	return &k, nil
 }
 
+func unmarshalStringSlice(raw string, dst *[]string) error {
+	if raw == "" || raw == "[]" {
+		*dst = nil
+		return nil
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return err
+	}
+	if len(out) == 0 {
+		*dst = nil
+		return nil
+	}
+	*dst = out
+	return nil
+}
+
+func marshalStringSlice(in []string) (string, error) {
+	if len(in) == 0 {
+		return "[]", nil
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+const apiKeySelectCols = `id, user_id, name, key_hash, key_prefix, scopes, rate_rps, rate_burst, allowed_tools, denied_tools, confirm_required_tools, created_at, last_used_at, revoked_at`
+
 func (s *SQLiteStore) KeysForUser(ctx context.Context, userID string) ([]*APIKey, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, user_id, name, key_hash, key_prefix, scopes, rate_rps, rate_burst, created_at, last_used_at, revoked_at
+		`SELECT `+apiKeySelectCols+`
 		 FROM api_keys WHERE user_id = ? ORDER BY created_at, id`, userID)
 	if err != nil {
 		return nil, err
@@ -517,7 +579,7 @@ func (s *SQLiteStore) KeysForUser(ctx context.Context, userID string) ([]*APIKey
 
 func (s *SQLiteStore) UserByKeyHash(ctx context.Context, keyHash string) (*User, *APIKey, error) {
 	k, err := scanAPIKey(s.db.QueryRowContext(ctx,
-		`SELECT id, user_id, name, key_hash, key_prefix, scopes, rate_rps, rate_burst, created_at, last_used_at, revoked_at
+		`SELECT `+apiKeySelectCols+`
 		 FROM api_keys WHERE key_hash = ?`, keyHash))
 	if err != nil {
 		return nil, nil, err
@@ -531,7 +593,7 @@ func (s *SQLiteStore) UserByKeyHash(ctx context.Context, keyHash string) (*User,
 
 func (s *SQLiteStore) RevokeAPIKey(ctx context.Context, userID, keyID string) error {
 	k, err := scanAPIKey(s.db.QueryRowContext(ctx,
-		`SELECT id, user_id, name, key_hash, key_prefix, scopes, rate_rps, rate_burst, created_at, last_used_at, revoked_at
+		`SELECT `+apiKeySelectCols+`
 		 FROM api_keys WHERE id = ? AND user_id = ?`, keyID, userID))
 	if err != nil {
 		return err
@@ -1615,4 +1677,158 @@ func (s *SQLiteStore) UpsertJobRun(ctx context.Context, r *JobRun) error {
 		   detail = excluded.detail`,
 		r.Job, formatTime(lastRun), r.LastResult, r.Detail)
 	return err
+}
+
+func (s *SQLiteStore) UpdateAPIKeyPolicy(ctx context.Context, userID, keyID string, policy ToolPolicy) (*APIKey, error) {
+	norm := policy.Normalize()
+	if err := norm.Validate(); err != nil {
+		return nil, err
+	}
+	allowedJSON, err := marshalStringSlice(norm.AllowedTools)
+	if err != nil {
+		return nil, err
+	}
+	deniedJSON, err := marshalStringSlice(norm.DeniedTools)
+	if err != nil {
+		return nil, err
+	}
+	confirmJSON, err := marshalStringSlice(norm.ConfirmRequiredTools)
+	if err != nil {
+		return nil, err
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE api_keys SET allowed_tools = ?, denied_tools = ?, confirm_required_tools = ?
+		 WHERE id = ? AND user_id = ?`,
+		allowedJSON, deniedJSON, confirmJSON, keyID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireRowsAffected(res); err != nil {
+		return nil, err
+	}
+	return scanAPIKey(s.db.QueryRowContext(ctx,
+		`SELECT `+apiKeySelectCols+` FROM api_keys WHERE id = ? AND user_id = ?`, keyID, userID))
+}
+
+func (s *SQLiteStore) AppendReceipt(ctx context.Context, r *Receipt) (*Receipt, error) {
+	if r == nil || r.UserID == "" || r.KeyID == "" || r.Tool == "" || r.Decision == "" {
+		return nil, errReceiptRequiredFields
+	}
+	id, err := newOpaqueID("rcp_")
+	if err != nil {
+		return nil, err
+	}
+	ts := r.Timestamp
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	} else {
+		ts = ts.UTC()
+	}
+
+	// Acquire the WAL write lock upfront with BEGIN IMMEDIATE so concurrent
+	// cross-process writers wait via busy_timeout instead of hitting a
+	// DEFERRED read->write upgrade SQLITE_BUSY error.
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
+	var exists int
+	if err := conn.QueryRowContext(ctx, `SELECT 1 FROM users WHERE id = ?`, r.UserID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+
+	var (
+		seq      int64 = 1
+		prevHash       = GenesisPrevHash
+	)
+	var lastSeq int64
+	var lastHash string
+	err = conn.QueryRowContext(ctx,
+		`SELECT seq, hash FROM policy_receipts WHERE user_id = ? ORDER BY seq DESC LIMIT 1`,
+		r.UserID).Scan(&lastSeq, &lastHash)
+	if err == nil {
+		seq = lastSeq + 1
+		prevHash = lastHash
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	rec := &Receipt{
+		ID:        id,
+		Seq:       seq,
+		UserID:    r.UserID,
+		KeyID:     r.KeyID,
+		Server:    r.Server,
+		Tool:      r.Tool,
+		Decision:  r.Decision,
+		Rule:      r.Rule,
+		Timestamp: ts,
+		PrevHash:  prevHash,
+	}
+	rec.Hash = ComputeReceiptHash(*rec)
+
+	if _, err := conn.ExecContext(ctx,
+		`INSERT INTO policy_receipts(id, seq, user_id, key_id, server, tool, decision, rule, timestamp, prev_hash, hash)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ID, rec.Seq, rec.UserID, rec.KeyID, rec.Server, rec.Tool, string(rec.Decision), rec.Rule,
+		formatTime(rec.Timestamp), rec.PrevHash, rec.Hash); err != nil {
+		return nil, err
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return nil, err
+	}
+	committed = true
+	return rec, nil
+}
+
+func (s *SQLiteStore) ReceiptsForUser(ctx context.Context, userID, keyID string, limit int) ([]*Receipt, error) {
+	query := `SELECT id, seq, user_id, key_id, server, tool, decision, rule, timestamp, prev_hash, hash
+		FROM policy_receipts WHERE user_id = ?`
+	args := []any{userID}
+	if keyID != "" {
+		query += ` AND key_id = ?`
+		args = append(args, keyID)
+	}
+	query += ` ORDER BY seq DESC`
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Receipt
+	for rows.Next() {
+		var rec Receipt
+		var dec, ts string
+		if err := rows.Scan(&rec.ID, &rec.Seq, &rec.UserID, &rec.KeyID, &rec.Server, &rec.Tool,
+			&dec, &rec.Rule, &ts, &rec.PrevHash, &rec.Hash); err != nil {
+			return nil, err
+		}
+		t, err := parseTime(ts)
+		if err != nil {
+			return nil, err
+		}
+		rec.Decision = PolicyDecision(dec)
+		rec.Timestamp = t
+		out = append(out, &rec)
+	}
+	return out, rows.Err()
 }

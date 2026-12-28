@@ -30,6 +30,7 @@ type MemStore struct {
 	channelByUser   map[string]string        // userID -> channel ID
 	alertDeliveries map[string]*AlertDelivery
 	jobRuns         map[string]*JobRun
+	receipts        map[string][]*Receipt // userID -> append-only receipts in seq ASC order
 }
 
 type alertNaturalKey struct {
@@ -80,6 +81,7 @@ func NewMemStore(encKey []byte) *MemStore {
 		channelByUser:   map[string]string{},
 		alertDeliveries: map[string]*AlertDelivery{},
 		jobRuns:         map[string]*JobRun{},
+		receipts:        map[string][]*Receipt{},
 	}
 }
 
@@ -244,6 +246,17 @@ func (m *MemStore) CreateAPIKey(ctx context.Context, userID, name string) (strin
 	return plain, k, nil
 }
 
+func cloneAPIKey(k *APIKey) *APIKey {
+	if k == nil {
+		return nil
+	}
+	cp := *k
+	cp.Policy = cloneToolPolicy(k.Policy)
+	cp.LastUsedAt = cloneTimePtr(k.LastUsedAt)
+	cp.RevokedAt = cloneTimePtr(k.RevokedAt)
+	return &cp
+}
+
 func (m *MemStore) KeysForUser(ctx context.Context, userID string) ([]*APIKey, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -252,16 +265,7 @@ func (m *MemStore) KeysForUser(ctx context.Context, userID string) ([]*APIKey, e
 		if k.UserID != userID {
 			continue
 		}
-		cp := *k
-		if k.LastUsedAt != nil {
-			t := *k.LastUsedAt
-			cp.LastUsedAt = &t
-		}
-		if k.RevokedAt != nil {
-			t := *k.RevokedAt
-			cp.RevokedAt = &t
-		}
-		out = append(out, &cp)
+		out = append(out, cloneAPIKey(k))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
@@ -283,7 +287,8 @@ func (m *MemStore) UserByKeyHash(ctx context.Context, keyHash string) (*User, *A
 	if !ok {
 		return nil, nil, ErrNotFound
 	}
-	return u, m.keys[id], nil
+	ucp := *u
+	return &ucp, cloneAPIKey(m.keys[id]), nil
 }
 
 func (m *MemStore) RevokeAPIKey(ctx context.Context, userID, keyID string) error {
@@ -1225,4 +1230,81 @@ func (m *MemStore) UpsertJobRun(ctx context.Context, r *JobRun) error {
 	}
 	m.jobRuns[r.Job] = cp
 	return nil
+}
+
+func (m *MemStore) UpdateAPIKeyPolicy(ctx context.Context, userID, keyID string, policy ToolPolicy) (*APIKey, error) {
+	norm := policy.Normalize()
+	if err := norm.Validate(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k, ok := m.keys[keyID]
+	if !ok || k.UserID != userID {
+		return nil, ErrNotFound
+	}
+	k.Policy = cloneToolPolicy(norm)
+	return cloneAPIKey(k), nil
+}
+
+func (m *MemStore) AppendReceipt(ctx context.Context, r *Receipt) (*Receipt, error) {
+	if r == nil || r.UserID == "" || r.KeyID == "" || r.Tool == "" || r.Decision == "" {
+		return nil, errReceiptRequiredFields
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.users[r.UserID]; !ok {
+		return nil, ErrNotFound
+	}
+	id, err := newOpaqueID("rcp_")
+	if err != nil {
+		return nil, err
+	}
+	chain := m.receipts[r.UserID]
+	seq := int64(1)
+	prevHash := GenesisPrevHash
+	if len(chain) > 0 {
+		last := chain[len(chain)-1]
+		seq = last.Seq + 1
+		prevHash = last.Hash
+	}
+	ts := r.Timestamp
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	} else {
+		ts = ts.UTC()
+	}
+	rec := &Receipt{
+		ID:        id,
+		Seq:       seq,
+		UserID:    r.UserID,
+		KeyID:     r.KeyID,
+		Server:    r.Server,
+		Tool:      r.Tool,
+		Decision:  r.Decision,
+		Rule:      r.Rule,
+		Timestamp: ts,
+		PrevHash:  prevHash,
+	}
+	rec.Hash = ComputeReceiptHash(*rec)
+	m.receipts[r.UserID] = append(chain, rec)
+	return cloneReceipt(rec), nil
+}
+
+func (m *MemStore) ReceiptsForUser(ctx context.Context, userID, keyID string, limit int) ([]*Receipt, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	chain := m.receipts[userID]
+	var out []*Receipt
+	for i := len(chain) - 1; i >= 0; i-- {
+		r := chain[i]
+		if keyID != "" && r.KeyID != keyID {
+			continue
+		}
+		out = append(out, cloneReceipt(r))
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
 }

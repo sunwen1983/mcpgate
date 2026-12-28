@@ -486,3 +486,53 @@ func (g *Gateway) operatorOnly(h http.Handler) http.Handler {
 		h.ServeHTTP(w, r)
 	})
 }
+
+// Gatekeeper confirmation header and JSON-RPC error codes for per-key
+// tool policies in cloud mode.
+const (
+	ConfirmHeader                    = "X-Mcpgate-Confirm"
+	JSONRPCErrorPolicyDenied         = -32003
+	JSONRPCErrorConfirmationRequired = -32004
+)
+
+func requestConfirmed(r *http.Request) bool {
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get(ConfirmHeader)), "true")
+}
+
+// enforceCloudToolPolicy evaluates the API key's tool policy for a cloud-mode
+// tools/call, appends an evidence receipt to the hash-chained audit log, and
+// writes the JSON-RPC error response if blocked. Returns true if the call is
+// allowed to proceed.
+func (g *Gateway) enforceCloudToolPolicy(w http.ResponseWriter, r *http.Request, log *slog.Logger, key *cloud.APIKey, serverName, tool string, id any) bool {
+	res := key.Policy.Evaluate(tool, requestConfirmed(r))
+	if _, err := g.cloudStore.AppendReceipt(r.Context(), &cloud.Receipt{
+		UserID:    key.UserID,
+		KeyID:     key.ID,
+		Server:    serverName,
+		Tool:      tool,
+		Decision:  res.Decision,
+		Rule:      res.Rule,
+		Timestamp: g.now(),
+	}); err != nil {
+		log.Error("append policy receipt failed", "tool", tool, "decision", res.Decision, "error", err)
+		writeRPCError(w, http.StatusInternalServerError, id, -32603, "failed to record policy receipt")
+		return false
+	}
+
+	switch res.Decision {
+	case cloud.DecisionAllow:
+		return true
+	case cloud.DecisionConfirm:
+		metrics.RequestsTotal.WithLabelValues(serverName, "tools/call", "rejected").Inc()
+		log.Info("request rejected", "reason", "confirmation_required", "tool", tool, "rule", res.Rule)
+		writeRPCError(w, http.StatusForbidden, id, JSONRPCErrorConfirmationRequired,
+			fmt.Sprintf("confirmation required for tool %q (rule: %s): retry with header %s: true", tool, res.Rule, ConfirmHeader))
+		return false
+	default:
+		metrics.RequestsTotal.WithLabelValues(serverName, "tools/call", "rejected").Inc()
+		log.Info("request rejected", "reason", "policy_denied", "tool", tool, "rule", res.Rule)
+		writeRPCError(w, http.StatusForbidden, id, JSONRPCErrorPolicyDenied,
+			fmt.Sprintf("policy denied tool %q (rule: %s)", tool, res.Rule))
+		return false
+	}
+}

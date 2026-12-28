@@ -525,6 +525,8 @@ var (
         <a href="#usage">Usage</a>
         <a href="#servers">Servers</a>
         <a href="#api-keys">API Keys</a>
+        <a href="#policies">Policies</a>
+        <a href="#receipts">Receipts</a>
         <a href="#quickstart">Quickstart</a>
         <a href="#plans">Billing</a>
         <a class="nav-signout" href="/auth/logout">Sign out</a>
@@ -746,6 +748,84 @@ var (
       <button type="submit" class="primary">Create API key</button>
     </form>
   </div>
+</section>
+
+<section id="policies">
+  <h2>Tool Policies (Per API Key)</h2>
+  <p class="muted">Optional glob rules per key. Empty lists allow all tools by default; deny always wins; confirm-required tools require <code>X-Mcpgate-Confirm: true</code>.</p>
+  {{if .KeyPolicies}}
+  <div class="card table-card"><div class="table-wrap"><table id="policies-table">
+    <thead>
+      <tr>
+        <th>Key</th>
+        <th>Allowed</th>
+        <th>Denied</th>
+        <th>Confirm Required</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+    {{range .KeyPolicies}}
+      <tr data-policy-key-id="{{.KeyID}}">
+        <td>{{.KeyName}} <span class="muted">(<code>{{.KeyID}}</code>)</span></td>
+        <td>{{if .AllowedCSV}}<code>{{.AllowedCSV}}</code>{{else}}<span class="muted">all (default)</span>{{end}}</td>
+        <td>{{if .DeniedCSV}}<code>{{.DeniedCSV}}</code>{{else}}<span class="muted">—</span>{{end}}</td>
+        <td>{{if .ConfirmCSV}}<code>{{.ConfirmCSV}}</code>{{else}}<span class="muted">—</span>{{end}}</td>
+        <td><button type="button" class="btn-sm" onclick="selectPolicyKey('{{.KeyID}}')">Edit</button></td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table></div></div>
+  <div class="card form-card">
+    <form id="policy-form" class="form-row" onsubmit="saveKeyPolicy(event)">
+      <select name="key_id" id="policy-key-select" aria-label="API key" onchange="syncPolicyInputs()">
+        {{range .KeyPolicies}}
+        <option value="{{.KeyID}}" data-allowed="{{.AllowedCSV}}" data-denied="{{.DeniedCSV}}" data-confirm="{{.ConfirmCSV}}">{{.KeyName}} ({{.KeyID}})</option>
+        {{end}}
+      </select>
+      <input name="allowed_tools" id="policy-allowed" class="input-grow" placeholder="allowed globs (comma-separated, empty = all)">
+      <input name="denied_tools" id="policy-denied" class="input-grow" placeholder="denied globs (wins over allow)">
+      <input name="confirm_required_tools" id="policy-confirm" class="input-grow" placeholder="confirm-required globs">
+      <button type="submit" class="primary">Save policy</button>
+    </form>
+  </div>
+  {{else}}
+  <div class="empty-state"><p>Create an active API key above to configure per-key tool policies.</p></div>
+  {{end}}
+</section>
+
+<section id="receipts">
+  <h2>Recent Receipts {{if .Receipts}}<span class="status-badge {{if .ReceiptsChainValid}}status-active{{else}}health-down{{end}}">{{if .ReceiptsChainValid}}Chain verified{{else}}Chain invalid{{end}}</span>{{end}}</h2>
+  {{if .Receipts}}
+  <div class="card table-card"><div class="table-wrap"><table id="receipts-table">
+    <thead>
+      <tr>
+        <th>Time (UTC)</th>
+        <th>Key</th>
+        <th>Server</th>
+        <th>Tool</th>
+        <th>Decision</th>
+        <th>Rule</th>
+        <th>Hash</th>
+      </tr>
+    </thead>
+    <tbody>
+    {{range .Receipts}}
+      <tr>
+        <td>{{.TimestampText}}</td>
+        <td><code>{{.KeyID}}</code></td>
+        <td><code>{{.Server}}</code></td>
+        <td><code>{{.Tool}}</code></td>
+        <td><span class="{{.BadgeClass}}">{{.Decision}}</span></td>
+        <td><code>{{.Rule}}</code></td>
+        <td><code title="{{.Hash}}">{{.HashShort}}</code></td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table></div></div>
+  {{else}}
+  <div class="empty-state"><p>No policy receipts yet. Every <code>tools/call</code> records a hash-chained evidence receipt.</p></div>
+  {{end}}
 </section>
 
 <section id="quickstart">
@@ -1020,6 +1100,43 @@ async function revokeKey(id) {
   var data = await apiCall('POST', '/api/v1/keys/' + encodeURIComponent(id) + '/revoke');
   if (data) location.reload();
 }
+function splitPolicyCSV(raw) {
+  if (!raw) return [];
+  return raw.split(',').map(function(s) { return s.trim(); }).filter(function(s) { return s.length > 0; });
+}
+function syncPolicyInputs() {
+  var sel = document.getElementById('policy-key-select');
+  if (!sel || sel.selectedIndex < 0) return;
+  var opt = sel.options[sel.selectedIndex];
+  var allowed = document.getElementById('policy-allowed');
+  var denied = document.getElementById('policy-denied');
+  var confirmEl = document.getElementById('policy-confirm');
+  if (allowed) allowed.value = opt.getAttribute('data-allowed') || '';
+  if (denied) denied.value = opt.getAttribute('data-denied') || '';
+  if (confirmEl) confirmEl.value = opt.getAttribute('data-confirm') || '';
+}
+function selectPolicyKey(id) {
+  var sel = document.getElementById('policy-key-select');
+  if (!sel) return;
+  sel.value = id;
+  syncPolicyInputs();
+  var allowed = document.getElementById('policy-allowed');
+  if (allowed) allowed.focus();
+}
+async function saveKeyPolicy(e) {
+  e.preventDefault();
+  var fd = new FormData(e.target);
+  var keyID = fd.get('key_id');
+  if (!keyID) return;
+  var payload = {
+    allowed_tools: splitPolicyCSV(fd.get('allowed_tools')),
+    denied_tools: splitPolicyCSV(fd.get('denied_tools')),
+    confirm_required_tools: splitPolicyCSV(fd.get('confirm_required_tools'))
+  };
+  var data = await apiCall('PUT', '/api/v1/keys/' + encodeURIComponent(keyID) + '/policy', payload);
+  if (data) location.reload();
+}
+syncPolicyInputs();
 async function ackAlert(id) {
   var data = await apiCall('POST', '/api/v1/alerts/' + encodeURIComponent(id) + '/ack', {});
   if (data) location.reload();
@@ -1637,6 +1754,72 @@ type keyUsageRowView struct {
 	LastUsedAt      *time.Time
 }
 
+type keyPolicyRowView struct {
+	KeyID      string
+	KeyName    string
+	AllowedCSV string
+	DeniedCSV  string
+	ConfirmCSV string
+}
+
+type receiptRowView struct {
+	TimestampText string
+	KeyID         string
+	Server        string
+	Tool          string
+	Decision      string
+	BadgeClass    string
+	Rule          string
+	Hash          string
+	HashShort     string
+}
+
+func buildKeyPolicyRows(keys []*cloud.APIKey) []keyPolicyRowView {
+	var rows []keyPolicyRowView
+	for _, k := range keys {
+		if k.Revoked() {
+			continue
+		}
+		rows = append(rows, keyPolicyRowView{
+			KeyID:      k.ID,
+			KeyName:    k.Name,
+			AllowedCSV: strings.Join(k.Policy.AllowedTools, ", "),
+			DeniedCSV:  strings.Join(k.Policy.DeniedTools, ", "),
+			ConfirmCSV: strings.Join(k.Policy.ConfirmRequiredTools, ", "),
+		})
+	}
+	return rows
+}
+
+func buildReceiptRows(receipts []*cloud.Receipt) []receiptRowView {
+	rows := make([]receiptRowView, 0, len(receipts))
+	for _, r := range receipts {
+		badge := "status-badge status-active"
+		switch r.Decision {
+		case cloud.DecisionDeny:
+			badge = "health-badge health-down"
+		case cloud.DecisionConfirm:
+			badge = "health-badge health-degraded"
+		}
+		short := r.Hash
+		if len(short) > 12 {
+			short = short[:12]
+		}
+		rows = append(rows, receiptRowView{
+			TimestampText: r.Timestamp.UTC().Format("2006-01-02 15:04:05"),
+			KeyID:         r.KeyID,
+			Server:        r.Server,
+			Tool:          r.Tool,
+			Decision:      string(r.Decision),
+			BadgeClass:    badge,
+			Rule:          r.Rule,
+			Hash:          r.Hash,
+			HashShort:     short,
+		})
+	}
+	return rows
+}
+
 type serverHealthView struct {
 	State           string
 	ShowTimes       bool
@@ -2042,6 +2225,18 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to load dashboard", http.StatusInternalServerError)
 		return
 	}
+	recentReceipts, err := s.store.ReceiptsForUser(ctx, user.ID, "", 25)
+	if err != nil {
+		s.logger.Error("dashboard load receipts failed", "user_id", user.ID, "error", err)
+		http.Error(w, "failed to load dashboard", http.StatusInternalServerError)
+		return
+	}
+	receiptsChainValid, err := s.verifyUserReceiptChain(ctx, user.ID)
+	if err != nil {
+		s.logger.Error("dashboard verify receipt chain failed", "user_id", user.ID, "error", err)
+		http.Error(w, "failed to load dashboard", http.StatusInternalServerError)
+		return
+	}
 	plan := cloud.PlanFor(user.Plan)
 	quotaView := buildQuotaCardView(usage.Month)
 	bannerAlerts, alertHistory := buildAlertViews(tenantAlerts, plan.MonthlyCallQuota, quotaView.ResetText)
@@ -2073,6 +2268,9 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		"Quota":                 quotaView,
 		"UsageServers":          buildServerUsageRows(usageServers.Servers),
 		"UsageKeys":             buildKeyUsageRows(usageKeys.Keys),
+		"KeyPolicies":           buildKeyPolicyRows(keys),
+		"Receipts":              buildReceiptRows(recentReceipts),
+		"ReceiptsChainValid":    receiptsChainValid,
 		"UnattributedCalls":     usageServers.Unattributed.Calls,
 		"UnattributedCallsText": formatInt(int64(usageServers.Unattributed.Calls)),
 		"Trend":                 buildDailyTrendView(usage.Days),

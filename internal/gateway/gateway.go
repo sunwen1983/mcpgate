@@ -1065,6 +1065,7 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 	var snap backendSnapshot
 	var backendOK bool
 	var apiKey config.APIKey
+	var cloudKey *cloud.APIKey
 	// usageUserID/usageServerID/usageKeyID identify the usage rows in
 	// cloud mode; empty in OSS mode, where nothing is recorded.
 	var usageUserID, usageServerID, usageKeyID string
@@ -1117,6 +1118,7 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		usageUserID, usageServerID, usageKeyID = userID, snap.serverID, ckey.ID
+		cloudKey = ckey
 		apiKey = cloudAPIKeyToConfig(cuser, ckey)
 		g.mu.RLock()
 		cfg = g.cfg
@@ -1192,6 +1194,25 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if isNotification {
+		// Enforce server tool filter and per-key cloud policy even on
+		// notification-form tools/call payloads (omitting "id") so a
+		// caller cannot bypass policy by dropping the JSON-RPC id.
+		if req.Method == "tools/call" {
+			if name, _ := req.Params["name"].(string); name != "" {
+				if toolBlocked(snap.cfg.ToolFilter, name) {
+					metrics.RequestsTotal.WithLabelValues(backendName, req.Method, "rejected").Inc()
+					log.Info("request rejected", "reason", "tool_blocked", "tool", name)
+					writeRPCError(w, http.StatusForbidden, nil, -32602,
+						fmt.Sprintf("tool %q is not available", name))
+					return
+				}
+				if g.cloudMode && cloudKey != nil {
+					if !g.enforceCloudToolPolicy(w, r, log, cloudKey, backendName, name, nil) {
+						return
+					}
+				}
+			}
+		}
 		// Notifications carry no id and get no response body (202 Accepted
 		// per MCP spec). They are forwarded fire-and-forget after auth,
 		// rate limiting, and the breaker check; failures are logged and
@@ -1224,6 +1245,13 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 			writeRPCError(w, http.StatusForbidden, id, -32602,
 				fmt.Sprintf("tool %q requires a scope this client does not hold", name))
 			return
+		}
+		if g.cloudMode && cloudKey != nil {
+			if name, _ := req.Params["name"].(string); name != "" {
+				if !g.enforceCloudToolPolicy(w, r, log, cloudKey, backendName, name, id) {
+					return
+				}
+			}
 		}
 	}
 

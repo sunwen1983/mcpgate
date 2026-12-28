@@ -72,6 +72,41 @@ try the gateway against your real servers; for production traffic you
 can't afford to lose, self-host (below) — that's still the production
 path. Details in [docs/cloud.md](docs/cloud.md).
 
+### Per-API-key tool policy and evidence receipts
+
+mcpgate Cloud enforces deterministic per-API-key tool policies before
+forwarding any `tools/call` (and before cache lookup or circuit-breaker
+checks) and writes a hash-chained evidence receipt for every decision —
+with no model in the allow/deny path:
+
+- **Policy rules (glob patterns per API key):** `allowed_tools`,
+  `denied_tools`, and `confirm_required_tools`. When no policy is
+  configured (all lists empty), every tool is allowed by default and
+  still produces an evidence receipt.
+- **Precedence:** `denied_tools` always wins (even over `allowed_tools`
+  and `confirm_required_tools`). When `allowed_tools` is non-empty,
+  tools not matching any allow pattern are denied. Tools matching
+  `confirm_required_tools` require explicit confirmation.
+- **Enforcement responses:**
+  - Denied calls return HTTP `403` with JSON-RPC error `-32003` naming
+    the tool and matched rule.
+  - Confirm-required calls return HTTP `403` with JSON-RPC error
+    `-32004` (`confirmation required`). Clients can retry the call with
+    header `X-Mcpgate-Confirm: true` to satisfy confirmation (denied
+    tools cannot be bypassed with this header).
+- **Evidence receipts (hash-chained audit log):** Every `tools/call`
+  decision appends an immutable receipt containing `seq`, `timestamp`,
+  `key_id` (opaque ID, never the API key secret), `server`, `tool`,
+  `decision` (`allow` / `deny` / `confirm`), `rule`, `prev_hash`, and
+  `hash` (SHA-256 over the canonical JSON encoding of `prev_hash` and
+  all fields). Tampering with or deleting any row breaks chain
+  verification.
+- **API & Dashboard:** Manage policies and inspect receipts in
+  `/dashboard` or via session-authenticated endpoints:
+  - `GET /api/v1/keys/{id}/policy` and `PUT /api/v1/keys/{id}/policy`
+  - `GET /api/v1/receipts` (optional `key_id` and `limit` query params;
+    returns `receipts` and `chain_valid`)
+
 ## Try it in 30 seconds
 
 ![mcpgate demo: a 401 without an API key, cache MISS then HIT, a tools/call, rate-limit 429s, and /healthz plus /metrics](docs/demo.gif)

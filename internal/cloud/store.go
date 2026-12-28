@@ -72,6 +72,7 @@ type APIKey struct {
 	Scopes     string
 	RateRPS    float64
 	RateBurst  int
+	Policy     ToolPolicy
 	CreatedAt  time.Time
 	LastUsedAt *time.Time
 	RevokedAt  *time.Time
@@ -266,6 +267,19 @@ type Store interface {
 	// last_used_at is absent or older than the touch gap (1h), so a
 	// hot key does not pay a write per request.
 	TouchKey(ctx context.Context, keyID string, at time.Time) error
+	// UpdateAPIKeyPolicy validates and persists the per-key tool policy
+	// for keyID owned by userID. Returns ErrNotFound if keyID does not
+	// exist or belongs to another user, or ErrInvalidPolicy if any glob
+	// pattern is malformed.
+	UpdateAPIKeyPolicy(ctx context.Context, userID, keyID string, policy ToolPolicy) (*APIKey, error)
+
+	// AppendReceipt appends a hash-chained evidence receipt to userID's
+	// append-only log, computing Seq, PrevHash, ID, and Hash atomically.
+	AppendReceipt(ctx context.Context, r *Receipt) (*Receipt, error)
+	// ReceiptsForUser returns recent receipts for userID ordered newest
+	// first (seq DESC). When keyID is non-empty, only receipts for that
+	// key are returned. limit > 0 bounds the number of rows returned.
+	ReceiptsForUser(ctx context.Context, userID, keyID string, limit int) ([]*Receipt, error)
 
 	CreateServer(ctx context.Context, userID string, srv *Server) (*Server, error)
 	// UpdateServer updates an existing server owned by userID,
