@@ -5,6 +5,15 @@ The full configuration reference for mcpgate: one YAML file. The guides that exp
 ```yaml
 listen: ":8080"
 
+# Optional: terminate TLS in the gateway itself (direct HTTPS on the
+# listen address) instead of a reverse proxy (see "TLS termination").
+# The pair is loaded at startup, so a bad path or mismatched key fails
+# fast; no effect in stdio mode.
+# tls:
+#   cert_file: "tls/cert.pem"  # PEM chain, leaf first
+#   key_file: "tls/key.pem"    # PEM private key; never logged
+#   # min_version: "1.2"       # "1.2" (default) or "1.3"
+
 api_keys:
   - key: "test-only-demo-key"      # X-API-Key or Bearer token
     name: "demo"              # appears in logs/metrics, never the key itself
@@ -93,6 +102,9 @@ backends:
 | Field | Required | Notes |
 |---|---|---|
 | `listen` | yes | Address the gateway binds, e.g. `:8080` |
+| `tls.cert_file` | with `tls` | PEM certificate chain, leaf first; loaded at startup |
+| `tls.key_file` | with `tls` | PEM private key matching `cert_file`; never logged |
+| `tls.min_version` | no | Lowest TLS version accepted: `"1.2"` (default) or `"1.3"` |
 | `api_keys` | yes | At least one; keys must be unique |
 | `api_keys[].scopes` | no | Scopes this key holds for per-tool authorization |
 | `default_rate_limit` | yes | Applies to keys without an override |
