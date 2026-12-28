@@ -28,59 +28,518 @@ var (
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>mcpgate Cloud Dashboard</title>
 <style>
-  body { font-family: system-ui, -apple-system, sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; color: #111; line-height: 1.5; }
-  header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #ddd; padding-bottom: 1rem; margin-bottom: 1.5rem; }
-  section { margin-bottom: 2rem; }
-  table { width: 100%; border-collapse: collapse; margin-top: 0.5rem; }
-  th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid #eee; font-size: 0.92rem; }
-  code { background: #f4f4f6; padding: 0.15rem 0.35rem; border-radius: 4px; font-size: 0.88rem; }
-  pre { background: #f4f4f6; padding: 0.75rem 1rem; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; margin: 0.4rem 0 0.9rem; }
-  pre code { background: none; padding: 0; font-size: inherit; }
-  .snippet-header { display: flex; justify-content: space-between; align-items: center; margin-top: 0.75rem; }
-  button { padding: 0.4rem 0.8rem; cursor: pointer; border: 1px solid #ccc; border-radius: 4px; background: #fff; }
-  button.primary { background: #111; color: #fff; border-color: #111; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; }
-  .card { border: 1px solid #ddd; border-radius: 6px; padding: 1rem; }
-  .muted { color: #555; font-size: 0.85rem; }
-  .quota-bar { background: #e5e7eb; border-radius: 999px; height: 10px; overflow: hidden; margin: 0.5rem 0; }
-  .quota-bar-fill { height: 100%; border-radius: 999px; }
-  .quota-ok { background: #334155; }
-  .quota-warning { background: #d97706; }
-  .quota-exhausted { background: #dc2626; }
-  .quota-exhausted-note { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; padding: 0.5rem 0.75rem; border-radius: 4px; margin-top: 0.5rem; font-size: 0.88rem; }
-  .trend-chart { display: flex; align-items: flex-end; gap: 3px; height: 96px; padding-top: 0.5rem; border-bottom: 1px solid #ddd; }
-  .trend-bar { flex: 1; background: #e2e8f0; border-radius: 2px 2px 0 0; min-height: 2px; }
-  .trend-bar-active { background: #334155; }
-  .trend-axis { display: flex; justify-content: space-between; font-size: 0.8rem; color: #555; margin-top: 0.35rem; }
-  .health-badge { display: inline-block; padding: 0.1rem 0.45rem; border-radius: 999px; font-size: 0.8rem; font-weight: 600; }
-  .health-healthy { background: #dcfce7; color: #166534; }
-  .health-degraded { background: #fef3c7; color: #92400e; }
-  .health-down { background: #fee2e2; color: #991b1b; }
-  .health-unknown { background: #e5e7eb; color: #374151; }
-  .plan-badge { display: inline-block; padding: 0.1rem 0.5rem; border-radius: 999px; font-size: 0.8rem; font-weight: 600; margin-left: 0.4rem; vertical-align: middle; }
-  .plan-free { background: #e5e7eb; color: #374151; }
-  .plan-pro { background: #dbeafe; color: #1e40af; }
-  .plan-team { background: #ede9fe; color: #5b21b6; }
-  .billing-notice { background: #eff6ff; border: 1px solid #bfdbfe; color: #1e3a8a; padding: 0.75rem 1rem; border-radius: 6px; margin-bottom: 1.5rem; font-size: 0.92rem; }
-  .plan-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; }
-  .alert { background: #fff8e1; border: 1px solid #f0c36d; padding: 0.75rem 1rem; border-radius: 6px; margin: 1rem 0; display: none; }
-  .alert-banners { display: flex; flex-direction: column; gap: 0.6rem; margin-bottom: 1.5rem; }
-  .alert-banner { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: 0.75rem 1rem; border-radius: 6px; border: 1px solid #f0c36d; background: #fff8e1; color: #78350f; }
-  .alert-banner-danger { border-color: #fecaca; background: #fef2f2; color: #991b1b; }
-  .alert-banner-text { flex: 1; font-size: 0.92rem; }
-  .form-row { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.75rem; }
-  input, select { padding: 0.4rem; border: 1px solid #ccc; border-radius: 4px; }
-  footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid #ddd; font-size: 0.85rem; color: #555; }
+  :root {
+    --bg: #0a0a0f;
+    --bg-elevated: #11131c;
+    --bg-surface: #151825;
+    --bg-code: #0d0f17;
+    --border: #202436;
+    --border-strong: #2d334c;
+    --text: #f1f5f9;
+    --text-secondary: #cbd5e1;
+    --text-muted: #94a3b8;
+    --accent: #22d3ee;
+    --accent-hover: #67e8f9;
+    --accent-ink: #041017;
+    --accent-soft: rgba(34, 211, 238, 0.1);
+    --accent-border: rgba(34, 211, 238, 0.42);
+    --success: #34d399;
+    --success-soft: rgba(52, 211, 153, 0.12);
+    --success-border: rgba(52, 211, 153, 0.35);
+    --warning: #f59e0b;
+    --warning-text: #fde68a;
+    --warning-soft: rgba(245, 158, 11, 0.12);
+    --warning-border: rgba(245, 158, 11, 0.38);
+    --danger: #f87171;
+    --danger-solid: #ef4444;
+    --danger-text: #fecaca;
+    --danger-soft: rgba(239, 68, 68, 0.12);
+    --danger-border: rgba(239, 68, 68, 0.4);
+    --purple: #c4b5fd;
+    --purple-soft: rgba(167, 139, 250, 0.14);
+    --purple-border: rgba(167, 139, 250, 0.38);
+    --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html { background: var(--bg); color-scheme: dark; }
+  body {
+    margin: 0;
+    font-family: var(--font-sans);
+    background:
+      radial-gradient(900px 420px at 50% -140px, rgba(34, 211, 238, 0.1), transparent 70%),
+      var(--bg);
+    color: var(--text);
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { color: var(--accent-hover); }
+  a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  code, pre { font-family: var(--font-mono); }
+  code {
+    background: rgba(148, 163, 184, 0.12);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    color: var(--text);
+    padding: 0.1rem 0.35rem;
+    border-radius: 4px;
+    font-size: 0.85em;
+  }
+  pre {
+    background: var(--bg-code);
+    border: 1px solid var(--border-strong);
+    padding: 0.9rem 1.1rem;
+    border-radius: 8px;
+    overflow-x: auto;
+    font-size: 0.85rem;
+    line-height: 1.6;
+    margin: 0.4rem 0 0.9rem;
+    color: var(--text);
+  }
+  pre code { background: none; border: none; padding: 0; font-size: inherit; color: inherit; }
+
+  .container { max-width: 1040px; margin: 0 auto; padding: 0 1.5rem; }
+  .site-header {
+    border-bottom: 1px solid var(--border);
+    background: rgba(10, 10, 15, 0.82);
+  }
+  .site-header-inner {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    padding: 0.9rem 0;
+  }
+  .brand-group { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.55rem;
+    color: var(--text);
+    font-weight: 700;
+    font-size: 1rem;
+    letter-spacing: -0.015em;
+  }
+  .brand:hover { color: var(--text); }
+  .brand-mark {
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    background: var(--accent);
+    box-shadow: 0 0 12px rgba(34, 211, 238, 0.65);
+    flex: none;
+  }
+  .nav-links {
+    display: flex;
+    align-items: center;
+    gap: 1.15rem;
+    font-size: 0.88rem;
+    flex-wrap: wrap;
+  }
+  .nav-links a { color: var(--text-muted); font-weight: 500; }
+  .nav-links a:hover { color: var(--text); }
+  .nav-links a.nav-signout {
+    color: var(--text-secondary);
+    padding: 0.35rem 0.75rem;
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    background: var(--bg-elevated);
+  }
+  .nav-links a.nav-signout:hover {
+    border-color: var(--accent-border);
+    color: var(--accent-hover);
+  }
+
+  .page-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 1rem;
+    flex-wrap: wrap;
+    padding: 2.25rem 0 1.5rem;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 1.75rem;
+  }
+  h1 {
+    margin: 0;
+    font-size: clamp(1.65rem, 3vw, 2.1rem);
+    line-height: 1.15;
+    letter-spacing: -0.025em;
+    font-weight: 750;
+    color: var(--text);
+  }
+  .page-meta {
+    margin: 0.35rem 0 0;
+    color: var(--text-muted);
+    font-size: 0.9rem;
+  }
+  .page-meta strong { color: var(--text-secondary); font-weight: 600; }
+
+  main section { margin-bottom: 2.25rem; }
+  h2 {
+    margin: 0 0 0.85rem;
+    font-size: 1.25rem;
+    letter-spacing: -0.02em;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+  h3 {
+    margin: 0 0 0.5rem;
+    font-size: 1rem;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+  p { margin: 0 0 0.85rem; color: var(--text-secondary); font-size: 0.94rem; }
+  .muted { color: var(--text-muted); font-size: 0.86rem; }
+
+  .cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.1rem; }
+  .card {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 1.25rem;
+  }
+  .table-card { padding: 0; overflow: hidden; }
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.75rem;
+    margin-bottom: 0.85rem;
+  }
+  .card-head h3 { margin: 0; }
+  .metric-hero {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 1.6rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--text);
+    line-height: 1.2;
+    margin: 0.25rem 0 0.65rem;
+  }
+  .metric-unit {
+    font-family: var(--font-sans);
+    font-size: 0.9rem;
+    font-weight: 500;
+    color: var(--text-muted);
+    letter-spacing: 0;
+  }
+  .metric-line {
+    font-size: 0.9rem;
+    color: var(--text-secondary);
+    margin: 0.25rem 0;
+  }
+  .metric-line strong {
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+  .empty-state {
+    background: var(--bg-elevated);
+    border: 1px dashed var(--border-strong);
+    border-radius: 12px;
+    padding: 1.5rem 1.25rem;
+    color: var(--text-secondary);
+    font-size: 0.92rem;
+  }
+  .empty-state strong { color: var(--text); }
+  .empty-state p { margin: 0; }
+  .empty-state p + p { margin-top: 0.35rem; }
+  .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td {
+    text-align: left;
+    padding: 0.7rem 0.75rem;
+    border-bottom: 1px solid var(--border);
+    font-size: 0.88rem;
+    vertical-align: top;
+  }
+  th {
+    color: var(--text-muted);
+    font-size: 0.76rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr:hover { background: rgba(255, 255, 255, 0.02); }
+
+  button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    padding: 0.48rem 0.9rem;
+    cursor: pointer;
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    background: var(--bg-surface);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 0.86rem;
+    font-weight: 600;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  }
+  button:hover { border-color: var(--accent-border); color: var(--accent-hover); }
+  button.primary {
+    background: var(--accent);
+    color: var(--accent-ink);
+    border-color: var(--accent);
+  }
+  button.primary:hover {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+    color: var(--accent-ink);
+  }
+  button.btn-danger {
+    background: var(--danger-soft);
+    color: var(--danger-text);
+    border-color: var(--danger-border);
+  }
+  button.btn-danger:hover {
+    background: rgba(239, 68, 68, 0.22);
+    border-color: var(--danger);
+    color: #fff;
+  }
+  .btn-sm { padding: 0.3rem 0.65rem; font-size: 0.8rem; }
+
+  .plan-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.18rem 0.6rem;
+    border-radius: 999px;
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+  }
+  .plan-free { background: rgba(148, 163, 184, 0.12); color: var(--text-secondary); border: 1px solid var(--border-strong); }
+  .plan-pro { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }
+  .plan-team { background: var(--purple-soft); color: var(--purple); border: 1px solid var(--purple-border); }
+
+  .quota-bar { background: var(--border); border-radius: 999px; height: 10px; overflow: hidden; margin: 0.65rem 0; }
+  .quota-bar-fill { height: 100%; border-radius: 999px; transition: width 180ms ease; }
+  .quota-ok { background: var(--accent); }
+  .quota-warning { background: var(--warning); }
+  .quota-exhausted { background: var(--danger-solid); }
+  .quota-exhausted-note {
+    background: var(--danger-soft);
+    border: 1px solid var(--danger-border);
+    color: var(--danger-text);
+    padding: 0.65rem 0.85rem;
+    border-radius: 8px;
+    margin-top: 0.75rem;
+    font-size: 0.86rem;
+  }
+
+  .trend-chart { display: flex; align-items: flex-end; gap: 3px; height: 104px; padding-top: 0.5rem; border-bottom: 1px solid var(--border-strong); }
+  .trend-bar { flex: 1; background: rgba(148, 163, 184, 0.16); border-radius: 3px 3px 0 0; min-height: 2px; }
+  .trend-bar-active { background: var(--accent); }
+  .trend-axis { display: flex; justify-content: space-between; font-family: var(--font-mono); font-size: 0.78rem; color: var(--text-muted); margin-top: 0.5rem; }
+
+  .health-badge, .status-badge {
+    display: inline-block;
+    padding: 0.12rem 0.5rem;
+    border-radius: 999px;
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+  }
+  .health-healthy { background: var(--success-soft); color: var(--success); border: 1px solid var(--success-border); }
+  .health-degraded { background: var(--warning-soft); color: var(--warning-text); border: 1px solid var(--warning-border); }
+  .health-down { background: var(--danger-soft); color: var(--danger-text); border: 1px solid var(--danger-border); }
+  .health-unknown { background: rgba(148, 163, 184, 0.12); color: var(--text-muted); border: 1px solid var(--border-strong); }
+  .status-active { background: var(--success-soft); color: var(--success); border: 1px solid var(--success-border); }
+  .status-revoked { background: rgba(148, 163, 184, 0.12); color: var(--text-muted); border: 1px solid var(--border-strong); }
+  .toolbar-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; margin-bottom: 1rem; }
+  .action-row { display: inline-flex; flex-wrap: wrap; gap: 0.4rem; }
+  .form-card { margin-top: 1rem; padding: 1rem 1.25rem; }
+  .form-card .form-row { margin-top: 0; }
+
+  .billing-notice {
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--text);
+    padding: 0.8rem 1rem;
+    border-radius: 10px;
+    margin-bottom: 1.5rem;
+    font-size: 0.92rem;
+  }
+  .plan-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+  .alert {
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--text);
+    padding: 0.8rem 1rem;
+    border-radius: 10px;
+    margin: 0 0 1.5rem;
+    display: none;
+    font-size: 0.9rem;
+    word-break: break-word;
+  }
+  .alert-banners { display: flex; flex-direction: column; gap: 0.65rem; margin-bottom: 1.5rem; }
+  .alert-banner {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    padding: 0.8rem 1rem;
+    border-radius: 10px;
+    border: 1px solid var(--warning-border);
+    background: var(--warning-soft);
+    color: var(--warning-text);
+  }
+  .alert-banner-danger { border-color: var(--danger-border); background: var(--danger-soft); color: var(--danger-text); }
+  .alert-banner-text { flex: 1; font-size: 0.9rem; }
+  .code-panels { display: flex; flex-direction: column; gap: 1rem; margin-top: 0.9rem; }
+  .code-panel {
+    background: var(--bg-code);
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  .code-panel-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    padding: 0.65rem 1rem;
+    border-bottom: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.02);
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    color: var(--text-muted);
+  }
+  .code-panel-label { color: var(--accent); font-weight: 600; }
+  .code-panel pre {
+    margin: 0;
+    border: none;
+    border-radius: 0;
+    padding: 1.05rem 1.15rem;
+    background: transparent;
+  }
+
+  .current-plan-card {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    flex-wrap: wrap;
+    margin-bottom: 1.15rem;
+    border-color: var(--border-strong);
+  }
+  .current-plan-head { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; margin-bottom: 0.35rem; }
+  .current-plan-head h3 { margin: 0; }
+  .current-plan-meta { margin: 0; color: var(--text-muted); font-size: 0.88rem; }
+  .plan-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.1rem; }
+  .plan-card { display: flex; flex-direction: column; gap: 0.85rem; }
+  .plan-featured {
+    border-color: var(--accent-border);
+    background: linear-gradient(180deg, rgba(34, 211, 238, 0.08) 0%, var(--bg-elevated) 44%);
+    box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.14), 0 14px 32px rgba(0, 0, 0, 0.4);
+  }
+  .plan-current { border-color: var(--accent-border); }
+  .plan-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; }
+  .plan-head h3 { margin: 0; font-size: 1.08rem; }
+  .plan-price {
+    font-size: 1.35rem;
+    font-weight: 750;
+    letter-spacing: -0.025em;
+    color: var(--text);
+  }
+  .plan-specs {
+    list-style: none;
+    margin: 0;
+    padding: 0.85rem 0 0;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    font-size: 0.88rem;
+    color: var(--text-secondary);
+  }
+  .plan-specs li { display: flex; align-items: baseline; gap: 0.45rem; }
+  .plan-specs li::before {
+    content: "";
+    width: 5px;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--accent);
+    flex: none;
+    transform: translateY(-2px);
+  }
+  .plan-footer { margin-top: auto; padding-top: 0.65rem; }
+  .plan-footer .plan-actions { flex-direction: column; align-items: stretch; }
+  .plan-footer button { width: 100%; }
+  .form-row { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 1rem; align-items: center; }
+  .input-grow { min-width: 240px; flex: 1; }
+  input, select {
+    padding: 0.52rem 0.75rem;
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    background: var(--bg-code);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 0.88rem;
+  }
+  input::placeholder { color: var(--text-muted); }
+
+  footer {
+    margin-top: 2.5rem;
+    padding: 1.75rem 0 3rem;
+    border-top: 1px solid var(--border);
+    font-size: 0.85rem;
+    color: var(--text-muted);
+  }
+  footer p { margin: 0; max-width: 82ch; color: var(--text-muted); font-size: 0.85rem; }
+
+  @media (max-width: 720px) {
+    .container { padding: 0 1rem; }
+    .site-header-inner { flex-wrap: wrap; }
+    .nav-links { gap: 0.75rem; }
+    .cards, .plan-grid { grid-template-columns: 1fr; }
+    .current-plan-card { flex-direction: column; align-items: flex-start; }
+    .form-row { flex-direction: column; align-items: stretch; }
+    .form-row input, .form-row select, .form-row button { width: 100%; min-width: 0; }
+  }
 </style>
 </head>
 <body>
-<header>
-  <div>
-    <strong>mcpgate Cloud</strong> &middot; Signed in as <strong>{{.User.GitHubLogin}}</strong> (<code>{{.User.ID}}</code>)
-    <span class="plan-badge plan-{{.Plan.ID}}">{{.Plan.Name}} plan</span>
+<header class="site-header">
+  <div class="container">
+    <div class="site-header-inner">
+      <div class="brand-group">
+        <a class="brand" href="/dashboard"><span class="brand-mark" aria-hidden="true"></span>mcpgate Cloud</a>
+        <span class="plan-badge plan-{{.Plan.ID}}">{{.Plan.Name}} plan</span>
+      </div>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#usage">Usage</a>
+        <a href="#servers">Servers</a>
+        <a href="#api-keys">API Keys</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href="#plans">Billing</a>
+        <a class="nav-signout" href="/auth/logout">Sign out</a>
+      </nav>
+    </div>
   </div>
-  <a href="/auth/logout">Sign out</a>
 </header>
+
+<main class="container">
+<div class="page-head">
+  <div>
+    <h1>Dashboard</h1>
+    <p class="page-meta">Signed in as <strong>{{.User.GitHubLogin}}</strong> (<code>{{.User.ID}}</code>)</p>
+  </div>
+</div>
 
 <div id="flash" class="alert" role="status"></div>
 
@@ -99,25 +558,31 @@ var (
 </div>
 {{end}}
 
-<section>
-  <h2>Usage</h2>
+<section id="usage">
+  <h2>Usage <span class="plan-badge plan-{{.Plan.ID}}">{{.Plan.Name}} plan</span></h2>
   <div class="cards">
     <div class="card">
-      <div><strong>Today ({{.Usage.Today.Day}})</strong></div>
-      <div>Tool calls: <strong>{{.Usage.Today.Calls}}</strong></div>
-      <div>tools/list calls: {{.Usage.Today.ListCalls}}</div>
-      <div>Errors: {{.Usage.Today.Errors}} &middot; Total ms: {{.Usage.Today.TotalMS}}</div>
+      <div class="card-head">
+        <h3>Today ({{.Usage.Today.Day}})</h3>
+        <span class="muted">UTC</span>
+      </div>
+      <div class="metric-hero"><strong>{{.Usage.Today.Calls}}</strong> <span class="metric-unit">tool calls</span></div>
+      <div class="metric-line">tools/list calls: {{.Usage.Today.ListCalls}}</div>
+      <div class="metric-line">Errors: {{.Usage.Today.Errors}} &middot; Total ms: {{.Usage.Today.TotalMS}}</div>
     </div>
     <div class="card">
-      <div><strong>This Month ({{.Usage.Month.Month}})</strong></div>
-      <div>Quota used: <strong>{{.Quota.UsedText}} / {{.Quota.QuotaText}}</strong> tools/call ({{.Quota.PercentText}})</div>
+      <div class="card-head">
+        <h3>This Month ({{.Usage.Month.Month}})</h3>
+        <span class="muted">{{.Quota.PercentText}}</span>
+      </div>
+      <div class="metric-line">Quota used: <strong>{{.Quota.UsedText}} / {{.Quota.QuotaText}}</strong> tools/call ({{.Quota.PercentText}})</div>
       <div class="quota-bar" role="progressbar" aria-valuenow="{{.Usage.Month.Used}}" aria-valuemin="0" aria-valuemax="{{.Usage.Month.Quota}}" aria-label="Monthly quota used">
         <div class="quota-bar-fill {{.Quota.BarClass}}" style="{{.Quota.BarWidthStyle}}"></div>
       </div>
-      <div>Remaining: <strong>{{.Quota.RemainingText}}</strong> &middot; Resets {{.Quota.ResetText}}</div>
-      <div>tools/list calls: {{.Usage.Month.ListCalls}} (unmetered)</div>
-      <div>Errors: {{.Usage.Month.Errors}} &middot; Total ms: {{.Usage.Month.TotalMS}}</div>
-      <div class="muted">Counts update within ~10 seconds.</div>
+      <div class="metric-line">Remaining: <strong>{{.Quota.RemainingText}}</strong> &middot; Resets {{.Quota.ResetText}}</div>
+      <div class="metric-line">tools/list calls: {{.Usage.Month.ListCalls}} (unmetered)</div>
+      <div class="metric-line">Errors: {{.Usage.Month.Errors}} &middot; Total ms: {{.Usage.Month.TotalMS}}</div>
+      <div class="muted" style="margin-top: 0.45rem;">Counts update within ~10 seconds.</div>
       {{if .Quota.Exhausted}}
       <div class="quota-exhausted-note">Calls to all your servers return HTTP 429 (<code>-32002 quota exceeded</code>) until the reset date. This includes <code>tools/list</code>.{{if and (eq .Plan.ID "free") .Billing.CheckoutEnabled}} Upgrade to Pro below for {{.Billing.ProQuotaText}} calls/month.{{end}}</div>
       {{end}}
@@ -128,7 +593,7 @@ var (
 <section>
   <h2>Per-Server Usage ({{.Usage.Month.Month}})</h2>
   {{if .UsageServers}}
-  <table id="per-server-usage">
+  <div class="card table-card"><div class="table-wrap"><table id="per-server-usage">
     <thead>
       <tr>
         <th>Server</th>
@@ -155,18 +620,18 @@ var (
       </tr>
     {{end}}
     </tbody>
-  </table>
+  </table></div></div>
   {{else}}
-  <p>No servers registered yet.</p>
+  <div class="empty-state"><p>No servers registered yet. Per-server metrics will appear once you register a server and route traffic through the gateway.</p></div>
   {{end}}
   {{if gt .UnattributedCalls 0}}
-  <p class="muted">Deleted servers also accounted for {{.UnattributedCallsText}} tool calls this month (included in quota total).</p>
+  <p class="muted" style="margin-top: 0.65rem;">Deleted servers also accounted for {{.UnattributedCallsText}} tool calls this month (included in quota total).</p>
   {{end}}
 </section>
 
 <section>
   <h2>Daily Trend (Last 30 Days)</h2>
-  <div class="trend-chart" role="img" aria-label="Daily tool calls over the last 30 days">
+  <div class="card"><div class="trend-chart" role="img" aria-label="Daily tool calls over the last 30 days">
     {{range .Trend.Days}}
     <div class="trend-bar{{if gt .Calls 0}} trend-bar-active{{end}}" style="{{.HeightStyle}}" title="{{.Day}}: {{.CallsText}} calls" data-day="{{.Day}}" data-calls="{{.Calls}}"></div>
     {{end}}
@@ -175,17 +640,17 @@ var (
     <span>{{.Trend.StartDay}}</span>
     <span>Peak: {{.Trend.PeakText}} calls/day</span>
     <span>{{.Trend.EndDay}}</span>
-  </div>
+  </div></div>
 </section>
 
-<section>
+<section id="servers">
   <h2>Registered Servers ({{len .Servers}} / {{.MaxServers}})</h2>
-  <p>
+  <div class="toolbar-row">
     <button type="button" class="primary" onclick="addDemoServer()">Add demo server</button>
-    <span>Registers the built-in <code>demo-echo</code> MCP backend so you can test immediately.</span>
-  </p>
+    <span class="muted">Registers the built-in <code>demo-echo</code> MCP backend so you can test immediately.</span>
+  </div>
   {{if .Servers}}
-  <table id="registered-servers">
+  <div class="card table-card"><div class="table-wrap"><table id="registered-servers">
     <thead>
       <tr><th>Name</th><th>Health</th><th>Gateway URL</th><th>Upstream</th><th>Auth</th><th>Timeout</th><th></th></tr>
     </thead>
@@ -204,32 +669,37 @@ var (
         <td><code>{{.URL}}</code></td>
         <td>{{if .AuthType}}{{.AuthType}}{{else}}none{{end}}</td>
         <td>{{.TimeoutMS}} ms</td>
-        <td><button type="button" onclick="deleteServer('{{.ID}}')">Delete</button></td>
+        <td><button type="button" class="btn-danger btn-sm" onclick="deleteServer('{{.ID}}')">Delete</button></td>
       </tr>
     {{end}}
     </tbody>
-  </table>
+  </table></div></div>
   {{else}}
-  <p>No servers registered yet. Click <strong>Add demo server</strong> or register a remote Streamable HTTP MCP server below.</p>
+  <div class="empty-state">
+    <p><strong>No servers registered yet.</strong></p>
+    <p class="muted">Click <strong>Add demo server</strong> above or register a remote Streamable HTTP MCP server below.</p>
+  </div>
   {{end}}
-  <form class="form-row" onsubmit="createServer(event)">
-    <input name="name" placeholder="server name (e.g. github)" required>
-    <input name="url" placeholder="https://example.com/mcp" required style="min-width: 260px;">
-    <select name="auth_type">
-      <option value="">No auth</option>
-      <option value="bearer">Bearer token</option>
-      <option value="basic">Basic auth</option>
-    </select>
-    <input name="auth_token" type="password" placeholder="bearer token (optional)">
-    <button type="submit">Add server</button>
-  </form>
+  <div class="card form-card">
+    <form class="form-row" onsubmit="createServer(event)">
+      <input name="name" placeholder="server name (e.g. github)" required>
+      <input name="url" class="input-grow" placeholder="https://example.com/mcp" required>
+      <select name="auth_type">
+        <option value="">No auth</option>
+        <option value="bearer">Bearer token</option>
+        <option value="basic">Basic auth</option>
+      </select>
+      <input name="auth_token" type="password" placeholder="bearer token (optional)">
+      <button type="submit" class="primary">Add server</button>
+    </form>
+  </div>
 </section>
 
-<section>
+<section id="api-keys">
   <h2>API Keys (<span id="api-keys-count">{{len .UsageKeys}}</span> / {{.MaxKeys}})</h2>
-  <p>Full key values are shown once at creation or rotation and never stored in plaintext.</p>
+  <p class="muted">Full key values are shown once at creation or rotation and never stored in plaintext.</p>
   {{if .UsageKeys}}
-  <table id="api-keys-table">
+  <div class="card table-card"><div class="table-wrap"><table id="api-keys-table">
     <thead>
       <tr>
         <th>Name</th>
@@ -247,126 +717,147 @@ var (
       <tr data-key-id="{{.ID}}">
         <td>{{.Name}}</td>
         <td><code>{{.KeyPrefix}}...</code></td>
-        <td>{{if .Revoked}}Revoked{{else}}Active{{end}}</td>
+        <td><span class="status-badge {{if .Revoked}}status-revoked{{else}}status-active{{end}}">{{if .Revoked}}Revoked{{else}}Active{{end}}</span></td>
         <td>{{.TodayCallsText}}</td>
         <td>{{.MonthCallsText}}</td>
         <td>{{.RateLimitedText}}</td>
         <td>{{if .LastUsedAt}}{{.LastUsedAt.Format "2006-01-02 15:04 UTC"}}{{else}}never{{end}}</td>
         <td>
           {{if not .Revoked}}
-          <button type="button" onclick="rollKey('{{.ID}}')">Roll</button>
-          <button type="button" onclick="revokeKey('{{.ID}}')">Revoke</button>
+          <div class="action-row">
+            <button type="button" class="btn-sm" onclick="rollKey('{{.ID}}')">Roll</button>
+            <button type="button" class="btn-danger btn-sm" onclick="revokeKey('{{.ID}}')">Revoke</button>
+          </div>
           {{end}}
         </td>
       </tr>
     {{end}}
     </tbody>
-  </table>
+  </table></div></div>
   {{else}}
-  <p id="no-api-keys">No API keys yet.</p>
+  <div id="no-api-keys" class="empty-state">
+    <p><strong>No API keys yet.</strong></p>
+    <p class="muted">Create your first API key below to authenticate MCP client requests with <code>X-API-Key</code> or <code>Authorization: Bearer</code>.</p>
+  </div>
   {{end}}
-  <form class="form-row" onsubmit="createKey(event)">
-    <input name="name" placeholder="key name (e.g. claude-desktop)">
-    <button type="submit">Create API key</button>
-  </form>
+  <div class="card form-card">
+    <form class="form-row" onsubmit="createKey(event)">
+      <input name="name" class="input-grow" placeholder="key name (e.g. claude-desktop)">
+      <button type="submit" class="primary">Create API key</button>
+    </form>
+  </div>
 </section>
 
 <section id="quickstart">
   <h2>Quickstart</h2>
   <p>Authenticate requests with <code>X-API-Key: &lt;your-api-key&gt;</code> (or <code>Authorization: Bearer &lt;your-api-key&gt;</code>). Replace <code>&lt;your-api-key&gt;</code> with the key shown once at creation.</p>
-  <div class="snippet-header">
-    <strong>List tools (<code>tools/list</code>)</strong>
-    <button type="button" onclick="copySnippet('qs-tools-list', this)">Copy</button>
-  </div>
-  <pre><code id="qs-tools-list">curl -X POST {{.QuickstartURL}} \
+  <div class="code-panels">
+    <div class="code-panel">
+      <div class="code-panel-bar">
+        <span class="code-panel-label">List tools (tools/list)</span>
+        <button type="button" class="btn-sm" onclick="copySnippet('qs-tools-list', this)">Copy</button>
+      </div>
+      <pre><code id="qs-tools-list">curl -X POST {{.QuickstartURL}} \
   -H 'Content-Type: application/json' \
   -H 'X-API-Key: &lt;your-api-key&gt;' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'</code></pre>
-  <div class="snippet-header">
-    <strong>Call a tool (<code>tools/call</code>, e.g. <code>demo-echo</code>)</strong>
-    <button type="button" onclick="copySnippet('qs-tools-call', this)">Copy</button>
-  </div>
-  <pre><code id="qs-tools-call">curl -X POST {{.QuickstartURL}} \
+    </div>
+    <div class="code-panel">
+      <div class="code-panel-bar">
+        <span class="code-panel-label">Call a tool (tools/call, e.g. demo-echo)</span>
+        <button type="button" class="btn-sm" onclick="copySnippet('qs-tools-call', this)">Copy</button>
+      </div>
+      <pre><code id="qs-tools-call">curl -X POST {{.QuickstartURL}} \
   -H 'Content-Type: application/json' \
   -H 'X-API-Key: &lt;your-api-key&gt;' \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello"}}}'</code></pre>
+    </div>
+  </div>
 </section>
 
 <section id="plans">
   <h2>Plans &amp; Billing <span class="plan-badge plan-{{.Plan.ID}}">{{.Plan.Name}} plan</span></h2>
   <p class="muted">No overage billing: reaching your monthly quota returns HTTP 429 until the next UTC month reset or a plan upgrade.</p>
-  <table id="plans-table">
-    <thead>
-      <tr>
-        <th>Feature</th>
-        {{range .Plans}}
-        <th>{{.Name}} ({{.PriceText}})</th>
+  <div class="card current-plan-card">
+    <div>
+      <div class="current-plan-head">
+        <h3>Current plan: {{.Plan.Name}}</h3>
+        <span class="plan-badge plan-{{.Plan.ID}}">{{.Plan.Name}} plan</span>
+      </div>
+      <p class="current-plan-meta">{{.Quota.QuotaText}} <code>tools/call</code>/mo &middot; {{.MaxServers}} servers &middot; {{.MaxKeys}} API keys &middot; {{.Plan.HistoryLabel}} usage history</p>
+    </div>
+    {{if and (eq .Plan.ID "pro") .Billing.CanOpenPortal}}
+    <div class="plan-actions">
+      <button type="button" class="primary" onclick="openBillingPortal()">Manage subscription</button>
+    </div>
+    {{else if and (eq .Plan.ID "free") .Billing.CheckoutEnabled}}
+    <div class="plan-actions">
+      {{if .Billing.MonthlyEnabled}}
+      <button type="button" class="primary" onclick="startCheckout('monthly')">Upgrade to Pro ({{.Billing.ProMonthlyText}})</button>
+      {{end}}
+      {{if .Billing.YearlyEnabled}}
+      <button type="button" onclick="startCheckout('yearly')">Upgrade to Pro ({{.Billing.ProYearlyText}})</button>
+      {{end}}
+    </div>
+    {{end}}
+  </div>
+  <div class="plan-grid">
+    {{range .Plans}}
+    <article class="card plan-card{{if eq .ID "pro"}} plan-featured{{end}}{{if .IsCurrent}} plan-current{{end}}">
+      <div class="plan-head">
+        <h3>{{.Name}}</h3>
+        {{if .IsCurrent}}
+        <span class="plan-badge plan-{{.ID}}">Current</span>
+        {{else if eq .ID "pro"}}
+        <span class="plan-badge plan-pro">Recommended</span>
         {{end}}
-      </tr>
-    </thead>
-    <tbody>
-      <tr>
-        <td><code>tools/call</code> quota</td>
-        {{range .Plans}}<td>{{.QuotaText}}</td>{{end}}
-      </tr>
-      <tr>
-        <td>Servers</td>
-        {{range .Plans}}<td>{{.MaxServers}}</td>{{end}}
-      </tr>
-      <tr>
-        <td>API keys</td>
-        {{range .Plans}}<td>{{.MaxKeys}}</td>{{end}}
-      </tr>
-      <tr>
-        <td>Rate limit</td>
-        {{range .Plans}}<td>{{.RateLimitText}}</td>{{end}}
-      </tr>
-      <tr>
-        <td>Usage history</td>
-        {{range .Plans}}<td>{{.HistoryLabel}}</td>{{end}}
-      </tr>
-      <tr>
-        <td>Status / Action</td>
-        {{range .Plans}}
-        <td>
-          {{if eq .ID "free"}}
-            {{if .IsCurrent}}<strong>Current plan</strong>{{else}}<span class="muted">Included</span>{{end}}
-          {{else if eq .ID "pro"}}
-            {{if .IsCurrent}}
-              <div class="plan-actions">
-                <strong>Current plan</strong>
-                {{if $.Billing.CanOpenPortal}}
-                <button type="button" onclick="openBillingPortal()">Manage subscription</button>
-                {{end}}
-              </div>
-            {{else if eq $.Plan.ID "team"}}
-              <span class="muted">Included</span>
-            {{else if $.Billing.CheckoutEnabled}}
-              <div class="plan-actions">
-                {{if $.Billing.MonthlyEnabled}}
-                <button type="button" class="primary" onclick="startCheckout('monthly')">Upgrade to Pro ({{$.Billing.ProMonthlyText}})</button>
-                {{end}}
-                {{if $.Billing.YearlyEnabled}}
-                <button type="button" onclick="startCheckout('yearly')">Upgrade to Pro ({{$.Billing.ProYearlyText}})</button>
-                {{end}}
-              </div>
-            {{else}}
-              <span class="muted">Billing not yet enabled</span>
-            {{end}}
+      </div>
+      <div class="plan-price">{{.PriceText}}</div>
+      <ul class="plan-specs">
+        <li><span><strong>{{.QuotaText}}</strong> <code>tools/call</code></span></li>
+        <li><span>{{.MaxServers}} servers</span></li>
+        <li><span>{{.MaxKeys}} API keys</span></li>
+        <li><span>{{.RateLimitText}}</span></li>
+        <li><span>{{.HistoryLabel}} usage history</span></li>
+      </ul>
+      <div class="plan-footer">
+        {{if eq .ID "free"}}
+          {{if .IsCurrent}}<strong>Current plan</strong>{{else}}<span class="muted">Included</span>{{end}}
+        {{else if eq .ID "pro"}}
+          {{if .IsCurrent}}
+            <div class="plan-actions">
+              <strong>Current plan</strong>
+              {{if $.Billing.CanOpenPortal}}
+              <button type="button" onclick="openBillingPortal()">Manage subscription</button>
+              {{end}}
+            </div>
+          {{else if eq $.Plan.ID "team"}}
+            <span class="muted">Included</span>
+          {{else if $.Billing.CheckoutEnabled}}
+            <div class="plan-actions">
+              {{if $.Billing.MonthlyEnabled}}
+              <button type="button" class="primary" onclick="startCheckout('monthly')">Upgrade to Pro ({{$.Billing.ProMonthlyText}})</button>
+              {{end}}
+              {{if $.Billing.YearlyEnabled}}
+              <button type="button" onclick="startCheckout('yearly')">Upgrade to Pro ({{$.Billing.ProYearlyText}})</button>
+              {{end}}
+            </div>
           {{else}}
-            {{if .IsCurrent}}<strong>Current plan</strong>{{else}}<span class="muted">Contact / waitlist (not yet available for self-serve)</span>{{end}}
+            <span class="muted">Billing not yet enabled</span>
           {{end}}
-        </td>
+        {{else}}
+          {{if .IsCurrent}}<strong>Current plan</strong>{{else}}<span class="muted">Contact / waitlist (not yet available for self-serve)</span>{{end}}
         {{end}}
-      </tr>
-    </tbody>
-  </table>
+      </div>
+    </article>
+    {{end}}
+  </div>
 </section>
 
 <section id="alerts-section">
   <h2>Alerts (Last 30 Days)</h2>
   {{if .AlertHistory}}
-  <table id="alerts-table">
+  <div class="card table-card"><div class="table-wrap"><table id="alerts-table">
     <thead>
       <tr>
         <th>Rule</th>
@@ -391,14 +882,16 @@ var (
       </tr>
     {{end}}
     </tbody>
-  </table>
+  </table></div></div>
   {{else}}
-  <p>No alerts in the last 30 days.</p>
+  <div class="empty-state"><p>No alerts in the last 30 days.</p></div>
   {{end}}
 </section>
 
+</main>
+
 <footer>
-  <p>{{.Disclosure}}</p>
+  <div class="container"><p>{{.Disclosure}}</p></div>
 </footer>
 
 <script>
@@ -448,6 +941,10 @@ async function deleteServer(id) {
 function appendKeyRow(data) {
   var table = document.getElementById('api-keys-table');
   if (!table) {
+    var card = document.createElement('div');
+    card.className = 'card table-card';
+    var wrap = document.createElement('div');
+    wrap.className = 'table-wrap';
     table = document.createElement('table');
     table.id = 'api-keys-table';
     var head = table.createTHead().insertRow();
@@ -457,12 +954,14 @@ function appendKeyRow(data) {
       head.appendChild(th);
     });
     table.createTBody();
+    wrap.appendChild(table);
+    card.appendChild(wrap);
     var empty = document.getElementById('no-api-keys');
-    if (empty) empty.replaceWith(table);
+    if (empty) empty.replaceWith(card);
   }
   var row = table.tBodies[0].insertRow();
   row.setAttribute('data-key-id', data.id);
-  var cells = [data.name, null, 'Active', '0', '0', '0', 'never', null];
+  var cells = [data.name, null, null, '0', '0', '0', 'never', null];
   cells.forEach(function(text) {
     var td = row.insertCell();
     if (text !== null) td.textContent = text;
@@ -470,14 +969,21 @@ function appendKeyRow(data) {
   var code = document.createElement('code');
   code.textContent = data.key_prefix + '...';
   row.cells[1].appendChild(code);
-  [['Roll', rollKey], ['Revoke', revokeKey]].forEach(function(pair) {
+  var badge = document.createElement('span');
+  badge.className = 'status-badge status-active';
+  badge.textContent = 'Active';
+  row.cells[2].appendChild(badge);
+  var actions = document.createElement('div');
+  actions.className = 'action-row';
+  [['Roll', rollKey, 'btn-sm'], ['Revoke', revokeKey, 'btn-danger btn-sm']].forEach(function(item) {
     var btn = document.createElement('button');
     btn.type = 'button';
-    btn.textContent = pair[0];
-    btn.addEventListener('click', function() { pair[1](data.id); });
-    row.cells[7].appendChild(btn);
-    row.cells[7].appendChild(document.createTextNode(' '));
+    btn.className = item[2];
+    btn.textContent = item[0];
+    btn.addEventListener('click', function() { item[1](data.id); });
+    actions.appendChild(btn);
   });
+  row.cells[7].appendChild(actions);
   var count = document.getElementById('api-keys-count');
   if (count) count.textContent = String(parseInt(count.textContent, 10) + 1);
 }
@@ -485,7 +991,11 @@ function markKeyRevoked(id) {
   if (!id) return;
   var row = document.querySelector('tr[data-key-id="' + id + '"]');
   if (!row) return;
-  row.cells[2].textContent = 'Revoked';
+  var badge = document.createElement('span');
+  badge.className = 'status-badge status-revoked';
+  badge.textContent = 'Revoked';
+  row.cells[2].textContent = '';
+  row.cells[2].appendChild(badge);
   row.cells[7].textContent = '';
 }
 async function createKey(e) {

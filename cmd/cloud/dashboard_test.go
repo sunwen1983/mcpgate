@@ -624,3 +624,335 @@ func TestDashboardQuickstartURLFallbacks(t *testing.T) {
 		})
 	}
 }
+
+func TestDashboardShellDesignAndAccessibility(t *testing.T) {
+	f := newTestFixture(t, true)
+	f.now = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	u, cookie := f.createSessionCookie(t, 8801, "shell-user")
+
+	rr := doReq(f.srv, http.MethodGet, "/dashboard", "", cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard status = %d, want 200", rr.Code)
+	}
+	html := rr.Body.String()
+
+	// Design tokens matching landing page, inline CSS only, focus-visible, responsive breakpoint.
+	for _, want := range []string{
+		"#0a0a0f",
+		"#22d3ee",
+		"ui-monospace",
+		"system-ui",
+		":focus-visible",
+		"@media (max-width: 720px)",
+		`class="site-header"`,
+		`class="brand"`,
+		"mcpgate Cloud",
+		"<nav",
+		`href="/auth/logout"`,
+		"Sign out",
+		u.GitHubLogin,
+		`class="plan-badge plan-free"`,
+		"Free plan",
+		"<main",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("dashboard HTML missing %q", want)
+		}
+	}
+
+	if strings.Contains(html, "ZgotmplZ") {
+		t.Error("dashboard HTML contains html/template escaping sentinel ZgotmplZ")
+	}
+
+	// Acceptance criterion 3: no external asset loads (no CDN/fonts/images/scripts).
+	externalAssetRe := regexp.MustCompile(`(?i)<(link|script|img|iframe|source)\b[^>]*(src|href)\s*=|@import\b|url\(\s*['"]?(https?:|//)`)
+	if match := externalAssetRe.FindString(html); match != "" {
+		t.Errorf("dashboard HTML loads external asset: %q", match)
+	}
+
+	// Semantic heading order: exactly one h1, starts at h1, no skipped levels.
+	headingRe := regexp.MustCompile(`(?i)<h([1-6])\b`)
+	matches := headingRe.FindAllStringSubmatch(html, -1)
+	if len(matches) == 0 {
+		t.Fatal("dashboard HTML has no headings")
+	}
+	h1Count := 0
+	prevLevel := 0
+	for _, m := range matches {
+		level := int(m[1][0] - '0')
+		if level == 1 {
+			h1Count++
+		}
+		if prevLevel == 0 && level != 1 {
+			t.Errorf("first heading is h%d, want h1", level)
+		}
+		if prevLevel > 0 && level > prevLevel+1 {
+			t.Errorf("heading level jumped from h%d to h%d", prevLevel, level)
+		}
+		prevLevel = level
+	}
+	if h1Count != 1 {
+		t.Errorf("h1 count = %d, want 1", h1Count)
+	}
+}
+
+func TestDashboardUsageSectionCardsAndProgressBar(t *testing.T) {
+	f := newTestFixture(t, true)
+	f.now = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	u, cookie := f.createSessionCookie(t, 8802, "usage-card-user")
+
+	ctx := context.Background()
+	srv, err := f.store.CreateServer(ctx, u.ID, &cloud.Server{
+		Name: "docs-mcp",
+		URL:  "https://public.example.com/docs",
+	})
+	if err != nil {
+		t.Fatalf("CreateServer: %v", err)
+	}
+	if err := f.store.RecordUsage(ctx, u.ID, srv.ID, f.now, 3500, 40, 2, 120000); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+
+	rr := doReq(f.srv, http.MethodGet, "/dashboard", "", cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard status = %d, want 200", rr.Code)
+	}
+	html := rr.Body.String()
+
+	_, usageHTML := extractSection(t, html, "usage")
+	for _, want := range []string{
+		"Free plan",
+		"<h3>Today (2026-12-15)</h3>",
+		"<h3>This Month (2026-12)</h3>",
+		"3,500 / 10,000",
+		"35.0%",
+		"6,500",
+		"Resets 2027-01-01 00:00 UTC",
+		`role="progressbar"`,
+		`aria-valuenow="3500"`,
+		`aria-valuemax="10000"`,
+		`class="quota-bar-fill quota-ok"`,
+		`width: 35.0%`,
+	} {
+		if !strings.Contains(usageHTML, want) {
+			t.Errorf("usage section missing %q\n%s", want, usageHTML)
+		}
+	}
+
+	// Per-server usage table and daily trend are wrapped in styled dark cards.
+	if !strings.Contains(html, `<div class="card table-card"><div class="table-wrap"><table id="per-server-usage">`) {
+		t.Error("per-server usage table should be wrapped in a dark table card")
+	}
+	if !strings.Contains(html, `<div class="card"><div class="trend-chart"`) {
+		t.Error("daily trend chart should be wrapped in a dark card")
+	}
+}
+
+func TestDashboardTokensAndServersSectionStyling(t *testing.T) {
+	f := newTestFixture(t, true)
+	f.now = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+
+	// 1. Empty state: zero servers and zero API keys render styled empty-state prompts + forms.
+	_, emptyCookie := f.createSessionCookie(t, 8803, "empty-tokens-user")
+	rrEmpty := doReq(f.srv, http.MethodGet, "/dashboard", "", emptyCookie)
+	if rrEmpty.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard (empty) status = %d, want 200", rrEmpty.Code)
+	}
+	emptyHTML := rrEmpty.Body.String()
+
+	_, srvEmptyHTML := extractSection(t, emptyHTML, "servers")
+	for _, want := range []string{
+		`class="empty-state"`,
+		"No servers registered yet",
+		`onsubmit="createServer(event)"`,
+		`name="name"`,
+		`name="url"`,
+		`name="auth_type"`,
+		`name="auth_token"`,
+	} {
+		if !strings.Contains(srvEmptyHTML, want) {
+			t.Errorf("empty servers section missing %q\n%s", want, srvEmptyHTML)
+		}
+	}
+
+	_, keysEmptyHTML := extractSection(t, emptyHTML, "api-keys")
+	for _, want := range []string{
+		`id="no-api-keys" class="empty-state"`,
+		"No API keys yet",
+		`onsubmit="createKey(event)"`,
+		`name="name"`,
+		"Create API key",
+	} {
+		if !strings.Contains(keysEmptyHTML, want) {
+			t.Errorf("empty api-keys section missing %q\n%s", want, keysEmptyHTML)
+		}
+	}
+
+	// 2. Populated state: tables in cards, status badges, destructive Revoke and Delete buttons.
+	u, popCookie := f.createSessionCookie(t, 8804, "pop-tokens-user")
+	ctx := context.Background()
+	if _, err := f.store.CreateServer(ctx, u.ID, &cloud.Server{
+		Name: "linear",
+		URL:  "https://public.example.com/linear",
+	}); err != nil {
+		t.Fatalf("CreateServer: %v", err)
+	}
+	_, key, err := f.store.CreateAPIKey(ctx, u.ID, "cursor-agent")
+	if err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+
+	rrPop := doReq(f.srv, http.MethodGet, "/dashboard", "", popCookie)
+	if rrPop.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard (populated) status = %d, want 200", rrPop.Code)
+	}
+	popHTML := rrPop.Body.String()
+
+	_, srvPopHTML := extractSection(t, popHTML, "servers")
+	for _, want := range []string{
+		`<div class="card table-card"><div class="table-wrap"><table id="registered-servers">`,
+		`class="btn-danger btn-sm"`,
+		">Delete</button>",
+	} {
+		if !strings.Contains(srvPopHTML, want) {
+			t.Errorf("populated servers section missing %q\n%s", want, srvPopHTML)
+		}
+	}
+
+	_, keysPopHTML := extractSection(t, popHTML, "api-keys")
+	for _, want := range []string{
+		`<div class="card table-card"><div class="table-wrap"><table id="api-keys-table">`,
+		key.KeyPrefix,
+		`class="status-badge status-active"`,
+		`class="btn-danger btn-sm" onclick="revokeKey('` + key.ID + `')"`,
+		">Revoke</button>",
+	} {
+		if !strings.Contains(keysPopHTML, want) {
+			t.Errorf("populated api-keys section missing %q\n%s", want, keysPopHTML)
+		}
+	}
+}
+
+func TestDashboardQuickstartPanelAndBillingCards(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC)
+
+	// 1. Billing disabled (Free user): code-panel quickstart, current-plan card, 3 plan cards, alerts empty state.
+	fNoBill := newTestFixture(t, true)
+	fNoBill.now = now
+	_, freeCookie := fNoBill.createSessionCookie(t, 8810, "bill-off-user")
+
+	rr := doReq(fNoBill.srv, http.MethodGet, "/dashboard", "", freeCookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard (billing disabled) status = %d, want 200", rr.Code)
+	}
+	html := rr.Body.String()
+
+	_, qsHTML := extractSection(t, html, "quickstart")
+	for _, want := range []string{
+		`class="code-panel"`,
+		`class="code-panel-bar"`,
+		`copySnippet('qs-tools-list', this)`,
+		`copySnippet('qs-tools-call', this)`,
+	} {
+		if !strings.Contains(qsHTML, want) {
+			t.Errorf("quickstart section missing %q\n%s", want, qsHTML)
+		}
+	}
+
+	_, plansHTML := extractSection(t, html, "plans")
+	if gotCards := strings.Count(plansHTML, `class="card plan-card`); gotCards != 3 {
+		t.Errorf("plan card count = %d, want 3\n%s", gotCards, plansHTML)
+	}
+	for _, want := range []string{
+		`class="card current-plan-card"`,
+		"plan-featured",
+		"Free plan",
+		"Billing not yet enabled",
+		"Contact / waitlist",
+	} {
+		if !strings.Contains(plansHTML, want) {
+			t.Errorf("billing-disabled plans section missing %q\n%s", want, plansHTML)
+		}
+	}
+	if strings.Contains(plansHTML, "startCheckout(") || strings.Contains(plansHTML, "openBillingPortal(") {
+		t.Error("billing-disabled plans section must not render checkout or portal triggers")
+	}
+
+	_, alertsHTML := extractSection(t, html, "alerts-section")
+	if !strings.Contains(alertsHTML, `class="empty-state"`) {
+		t.Errorf("empty alerts section missing styled empty-state\n%s", alertsHTML)
+	}
+
+	// 2. Billing enabled: Free user gets Upgrade to Pro CTAs; Pro user with Stripe customer gets Manage subscription.
+	store := cloud.NewMemStore(testEncKey)
+	srv := NewServer(store, Options{
+		PublicBaseURL:         "https://mcpgate-cloud.fly.dev",
+		SSRFLookup:            fakeLookup,
+		Now:                   func() time.Time { return now },
+		PruneInterval:         -1,
+		AlertInterval:         -1,
+		StripeSecretKey:       "sk_test_fake",
+		StripeWebhookSecret:   "whsec_test_fake",
+		StripePriceProMonthly: "price_monthly_fake",
+		StripePriceProYearly:  "price_yearly_fake",
+	})
+
+	uFree, err := store.CreateUser(ctx, 8811, "bill-on-free", "")
+	if err != nil {
+		t.Fatalf("CreateUser free: %v", err)
+	}
+	sessFree, err := store.CreateSession(ctx, uFree.ID, now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("CreateSession free: %v", err)
+	}
+	rrFree := doReq(srv, http.MethodGet, "/dashboard", "", &http.Cookie{Name: sessionCookieName, Value: sessFree.ID})
+	if rrFree.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard (free, billing on) status = %d, want 200", rrFree.Code)
+	}
+	_, freePlansHTML := extractSection(t, rrFree.Body.String(), "plans")
+	for _, want := range []string{
+		`class="card current-plan-card"`,
+		"Upgrade to Pro ($19/mo)",
+		"Upgrade to Pro ($190/yr)",
+		"startCheckout('monthly')",
+		"startCheckout('yearly')",
+	} {
+		if !strings.Contains(freePlansHTML, want) {
+			t.Errorf("free billing-on plans section missing %q\n%s", want, freePlansHTML)
+		}
+	}
+	if strings.Contains(freePlansHTML, "openBillingPortal(") || strings.Contains(freePlansHTML, "Billing not yet enabled") {
+		t.Error("free billing-on plans section should not show portal or disabled notice")
+	}
+
+	uPro, err := store.CreateUser(ctx, 8812, "bill-on-pro", "")
+	if err != nil {
+		t.Fatalf("CreateUser pro: %v", err)
+	}
+	if err := store.SetUserStripeSubscription(ctx, uPro.ID, "cus_pro_cards", "sub_pro_cards", cloud.PlanPro); err != nil {
+		t.Fatalf("SetUserStripeSubscription: %v", err)
+	}
+	sessPro, err := store.CreateSession(ctx, uPro.ID, now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("CreateSession pro: %v", err)
+	}
+	rrPro := doReq(srv, http.MethodGet, "/dashboard", "", &http.Cookie{Name: sessionCookieName, Value: sessPro.ID})
+	if rrPro.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard (pro, billing on) status = %d, want 200", rrPro.Code)
+	}
+	_, proPlansHTML := extractSection(t, rrPro.Body.String(), "plans")
+	for _, want := range []string{
+		`class="card current-plan-card"`,
+		"Pro plan",
+		"Manage subscription",
+		"openBillingPortal()",
+	} {
+		if !strings.Contains(proPlansHTML, want) {
+			t.Errorf("pro billing-on plans section missing %q\n%s", want, proPlansHTML)
+		}
+	}
+	if strings.Contains(proPlansHTML, "startCheckout(") {
+		t.Error("pro plans section must not render startCheckout")
+	}
+}
