@@ -1974,14 +1974,14 @@ func buildKeyBudgetViews(keys []*cloud.APIKey, spendByKey map[string]cloud.KeySp
 		proj := k.Budget.Project(sp, now)
 
 		v := keyBudgetView{
-			KeyID:           k.ID,
-			KeyName:         k.Name,
-			Configured:      proj.Configured,
-			StatusLabel:     "off",
+			KeyID:            k.ID,
+			KeyName:          k.Name,
+			Configured:       proj.Configured,
+			StatusLabel:      "off",
 			StatusBadgeClass: "status-badge",
-			BarClass:        "quota-ok",
-			DailyReqText:    "—",
-			MonthlyReqText:  "—",
+			BarClass:         "quota-ok",
+			DailyReqText:     "—",
+			MonthlyReqText:   "—",
 			DailyCostText:    "—",
 			MonthlyCostText:  "—",
 			DefaultCostLabel: fmt.Sprintf("default (%s)", formatUSDCompact(k.Budget.EffectiveDefaultToolCostUSD())),
