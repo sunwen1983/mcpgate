@@ -178,6 +178,9 @@ type Gateway struct {
 	// usageRecorder buffers usage rows and flushes them to the
 	// store, and answers quota checks from memory. Nil in OSS mode.
 	usageRecorder *usageRecorder
+	// budgetMu serializes per-key CostGate spend check + record in cloud
+	// mode so concurrent calls cannot race past a hard cap.
+	budgetMu sync.Mutex
 	// redisClient is nil when Redis is not configured or was
 	// unreachable at startup; limiters then fall back to in-process.
 	redisClient *redis.Client

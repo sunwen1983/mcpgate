@@ -487,52 +487,114 @@ func (g *Gateway) operatorOnly(h http.Handler) http.Handler {
 	})
 }
 
-// Gatekeeper confirmation header and JSON-RPC error codes for per-key
-// tool policies in cloud mode.
+// Gatekeeper confirmation header, CostGate budget warning headers, and
+// JSON-RPC error codes for per-key tool policies and budgets in cloud mode.
 const (
 	ConfirmHeader                    = "X-Mcpgate-Confirm"
+	BudgetWarningHeader              = "X-Mcpgate-Budget-Warning"
+	BudgetStatusHeader               = "X-Mcpgate-Budget-Status"
 	JSONRPCErrorPolicyDenied         = -32003
 	JSONRPCErrorConfirmationRequired = -32004
+	JSONRPCErrorBudgetExceeded       = -32005
 )
 
 func requestConfirmed(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get(ConfirmHeader)), "true")
 }
 
-// enforceCloudToolPolicy evaluates the API key's tool policy for a cloud-mode
-// tools/call, appends an evidence receipt to the hash-chained audit log, and
-// writes the JSON-RPC error response if blocked. Returns true if the call is
-// allowed to proceed.
-func (g *Gateway) enforceCloudToolPolicy(w http.ResponseWriter, r *http.Request, log *slog.Logger, key *cloud.APIKey, serverName, tool string, id any) bool {
-	res := key.Policy.Evaluate(tool, requestConfirmed(r))
+func (g *Gateway) appendPolicyReceipt(w http.ResponseWriter, r *http.Request, log *slog.Logger, key *cloud.APIKey, serverName, tool string, decision cloud.PolicyDecision, rule string, ts time.Time, id any) bool {
 	if _, err := g.cloudStore.AppendReceipt(r.Context(), &cloud.Receipt{
 		UserID:    key.UserID,
 		KeyID:     key.ID,
 		Server:    serverName,
 		Tool:      tool,
-		Decision:  res.Decision,
-		Rule:      res.Rule,
-		Timestamp: g.now(),
+		Decision:  decision,
+		Rule:      rule,
+		Timestamp: ts,
 	}); err != nil {
-		log.Error("append policy receipt failed", "tool", tool, "decision", res.Decision, "error", err)
+		log.Error("append policy receipt failed", "tool", tool, "decision", decision, "error", err)
 		writeRPCError(w, http.StatusInternalServerError, id, -32603, "failed to record policy receipt")
 		return false
 	}
+	return true
+}
 
-	switch res.Decision {
-	case cloud.DecisionAllow:
-		return true
-	case cloud.DecisionConfirm:
-		metrics.RequestsTotal.WithLabelValues(serverName, "tools/call", "rejected").Inc()
-		log.Info("request rejected", "reason", "confirmation_required", "tool", tool, "rule", res.Rule)
-		writeRPCError(w, http.StatusForbidden, id, JSONRPCErrorConfirmationRequired,
-			fmt.Sprintf("confirmation required for tool %q (rule: %s): retry with header %s: true", tool, res.Rule, ConfirmHeader))
-		return false
-	default:
+// enforceCloudToolPolicy evaluates the API key's tool policy and (when
+// configured) CostGate spend budget for a cloud-mode tools/call, appends an
+// evidence receipt to the hash-chained audit log, and writes the JSON-RPC
+// error response if blocked. Returns true if the call is allowed to proceed.
+// When no budget is configured on the key, behavior is identical to policy-only
+// enforcement.
+func (g *Gateway) enforceCloudToolPolicy(w http.ResponseWriter, r *http.Request, log *slog.Logger, key *cloud.APIKey, serverName, tool string, id any) bool {
+	res := key.Policy.Evaluate(tool, requestConfirmed(r))
+
+	if res.Decision != cloud.DecisionAllow {
+		if !g.appendPolicyReceipt(w, r, log, key, serverName, tool, res.Decision, res.Rule, g.now(), id) {
+			return false
+		}
+		if res.Decision == cloud.DecisionConfirm {
+			metrics.RequestsTotal.WithLabelValues(serverName, "tools/call", "rejected").Inc()
+			log.Info("request rejected", "reason", "confirmation_required", "tool", tool, "rule", res.Rule)
+			writeRPCError(w, http.StatusForbidden, id, JSONRPCErrorConfirmationRequired,
+				fmt.Sprintf("confirmation required for tool %q (rule: %s): retry with header %s: true", tool, res.Rule, ConfirmHeader))
+			return false
+		}
 		metrics.RequestsTotal.WithLabelValues(serverName, "tools/call", "rejected").Inc()
 		log.Info("request rejected", "reason", "policy_denied", "tool", tool, "rule", res.Rule)
 		writeRPCError(w, http.StatusForbidden, id, JSONRPCErrorPolicyDenied,
 			fmt.Sprintf("policy denied tool %q (rule: %s)", tool, res.Rule))
 		return false
 	}
+
+	// Fast path: no budget configured -> zero behavior change.
+	if key.Budget.IsEmpty() {
+		return g.appendPolicyReceipt(w, r, log, key, serverName, tool, res.Decision, res.Rule, g.now(), id)
+	}
+
+	// CostGate budget enforcement: serialize check + receipt + spend recording
+	// and read the clock inside the lock so concurrent requests cannot race
+	// past a hard cap or skew UTC day/receipt ordering.
+	g.budgetMu.Lock()
+	defer g.budgetMu.Unlock()
+
+	now := g.now()
+	spend, err := g.cloudStore.KeyBudgetSpend(r.Context(), key.ID, now)
+	if err != nil {
+		log.Error("load key budget spend failed", "tool", tool, "error", err)
+		writeRPCError(w, http.StatusInternalServerError, id, -32603, "failed to evaluate budget")
+		return false
+	}
+	bres := key.Budget.Evaluate(spend, tool)
+
+	receiptDecision := res.Decision
+	receiptRule := res.Rule
+	if bres.Decision == cloud.DecisionBudgetDeny || bres.Decision == cloud.DecisionBudgetWarn {
+		receiptDecision = bres.Decision
+		receiptRule = bres.Rule
+	}
+
+	if !g.appendPolicyReceipt(w, r, log, key, serverName, tool, receiptDecision, receiptRule, now, id) {
+		return false
+	}
+
+	if bres.Decision == cloud.DecisionBudgetDeny {
+		metrics.RequestsTotal.WithLabelValues(serverName, "tools/call", "rejected").Inc()
+		w.Header().Set(BudgetStatusHeader, "exceeded")
+		log.Info("request rejected", "reason", "budget_exceeded", "tool", tool, "cap", bres.Cap, "rule", bres.Rule)
+		writeRPCError(w, http.StatusTooManyRequests, id, JSONRPCErrorBudgetExceeded,
+			fmt.Sprintf("budget exceeded for tool %q: %s", tool, bres.Message))
+		return false
+	}
+
+	if err := g.cloudStore.RecordKeyBudgetSpend(r.Context(), key.ID, key.UserID, now, 1, bres.CostMicros); err != nil {
+		log.Error("record key budget spend failed", "tool", tool, "error", err)
+		writeRPCError(w, http.StatusInternalServerError, id, -32603, "failed to record budget spend")
+		return false
+	}
+	if bres.Decision == cloud.DecisionBudgetWarn {
+		w.Header().Set(BudgetStatusHeader, "warning")
+		w.Header().Set(BudgetWarningHeader, bres.Message)
+		log.Info("budget warning threshold reached", "tool", tool, "cap", bres.Cap, "rule", bres.Rule)
+	}
+	return true
 }

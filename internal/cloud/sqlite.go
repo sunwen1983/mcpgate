@@ -44,6 +44,7 @@ var schema = []string{
 		allowed_tools TEXT NOT NULL DEFAULT '[]',
 		denied_tools TEXT NOT NULL DEFAULT '[]',
 		confirm_required_tools TEXT NOT NULL DEFAULT '[]',
+		budget_json TEXT NOT NULL DEFAULT '{}',
 		created_at TEXT NOT NULL,
 		last_used_at TEXT,
 		revoked_at TEXT
@@ -173,6 +174,15 @@ var schema = []string{
 )`,
 	`CREATE INDEX IF NOT EXISTS idx_policy_receipts_user_seq ON policy_receipts(user_id, seq DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_policy_receipts_user_key_seq ON policy_receipts(user_id, key_id, seq DESC)`,
+	`CREATE TABLE IF NOT EXISTS key_budget_usage_daily(
+  key_id      TEXT NOT NULL,
+  user_id     TEXT NOT NULL,
+  day         TEXT NOT NULL,
+  requests    INTEGER NOT NULL DEFAULT 0,
+  cost_micros INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(key_id, day)
+)`,
+	`CREATE INDEX IF NOT EXISTS idx_key_budget_usage_user_day ON key_budget_usage_daily(user_id, day)`,
 }
 
 // SQLiteStore is the Store implementation backed by a SQLite file.
@@ -232,6 +242,7 @@ func Open(path string, encKey []byte) (*SQLiteStore, error) {
 		{"api_keys", "allowed_tools", "TEXT NOT NULL DEFAULT '[]'"},
 		{"api_keys", "denied_tools", "TEXT NOT NULL DEFAULT '[]'"},
 		{"api_keys", "confirm_required_tools", "TEXT NOT NULL DEFAULT '[]'"},
+		{"api_keys", "budget_json", "TEXT NOT NULL DEFAULT '{}'"},
 	} {
 		if err := ensureColumn(db, col.table, col.name, col.def); err != nil {
 			db.Close()
@@ -488,10 +499,10 @@ func (s *SQLiteStore) CreateAPIKey(ctx context.Context, userID, name string) (st
 
 func scanAPIKey(row interface{ Scan(...any) error }) (*APIKey, error) {
 	var k APIKey
-	var allowedJSON, deniedJSON, confirmJSON string
+	var allowedJSON, deniedJSON, confirmJSON, budgetJSON string
 	var created, lastUsed, revoked sql.NullString
 	if err := row.Scan(&k.ID, &k.UserID, &k.Name, &k.KeyHash, &k.KeyPrefix, &k.Scopes,
-		&k.RateRPS, &k.RateBurst, &allowedJSON, &deniedJSON, &confirmJSON, &created, &lastUsed, &revoked); err != nil {
+		&k.RateRPS, &k.RateBurst, &allowedJSON, &deniedJSON, &confirmJSON, &budgetJSON, &created, &lastUsed, &revoked); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -504,6 +515,9 @@ func scanAPIKey(row interface{ Scan(...any) error }) (*APIKey, error) {
 		return nil, err
 	}
 	if err := unmarshalStringSlice(confirmJSON, &k.Policy.ConfirmRequiredTools); err != nil {
+		return nil, err
+	}
+	if err := unmarshalKeyBudget(budgetJSON, &k.Budget); err != nil {
 		return nil, err
 	}
 	t, err := parseTime(created.String)
@@ -556,7 +570,7 @@ func marshalStringSlice(in []string) (string, error) {
 	return string(b), nil
 }
 
-const apiKeySelectCols = `id, user_id, name, key_hash, key_prefix, scopes, rate_rps, rate_burst, allowed_tools, denied_tools, confirm_required_tools, created_at, last_used_at, revoked_at`
+const apiKeySelectCols = `id, user_id, name, key_hash, key_prefix, scopes, rate_rps, rate_burst, allowed_tools, denied_tools, confirm_required_tools, budget_json, created_at, last_used_at, revoked_at`
 
 func (s *SQLiteStore) KeysForUser(ctx context.Context, userID string) ([]*APIKey, error) {
 	rows, err := s.db.QueryContext(ctx,
@@ -1829,6 +1843,125 @@ func (s *SQLiteStore) ReceiptsForUser(ctx context.Context, userID, keyID string,
 		rec.Decision = PolicyDecision(dec)
 		rec.Timestamp = t
 		out = append(out, &rec)
+	}
+	return out, rows.Err()
+}
+
+func marshalKeyBudget(b KeyBudget) (string, error) {
+	if b.IsEmpty() && b.DefaultToolCost == 0 && len(b.ToolCosts) == 0 {
+		return "{}", nil
+	}
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func unmarshalKeyBudget(raw string, dst *KeyBudget) error {
+	if raw == "" || raw == "{}" {
+		*dst = KeyBudget{}
+		return nil
+	}
+	var b KeyBudget
+	if err := json.Unmarshal([]byte(raw), &b); err != nil {
+		return err
+	}
+	if len(b.ToolCosts) == 0 {
+		b.ToolCosts = nil
+	}
+	*dst = b
+	return nil
+}
+
+func (s *SQLiteStore) UpdateAPIKeyBudget(ctx context.Context, userID, keyID string, budget KeyBudget) (*APIKey, error) {
+	norm := budget.Normalize()
+	if err := norm.Validate(); err != nil {
+		return nil, err
+	}
+	budgetJSON, err := marshalKeyBudget(norm)
+	if err != nil {
+		return nil, err
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE api_keys SET budget_json = ? WHERE id = ? AND user_id = ?`,
+		budgetJSON, keyID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireRowsAffected(res); err != nil {
+		return nil, err
+	}
+	return scanAPIKey(s.db.QueryRowContext(ctx,
+		`SELECT `+apiKeySelectCols+` FROM api_keys WHERE id = ? AND user_id = ?`, keyID, userID))
+}
+
+func (s *SQLiteStore) RecordKeyBudgetSpend(ctx context.Context, keyID, userID string, at time.Time, requests, costMicros int64) error {
+	if keyID == "" || userID == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO key_budget_usage_daily(key_id, user_id, day, requests, cost_micros)
+		 VALUES(?, ?, ?, ?, ?)
+		 ON CONFLICT(key_id, day) DO UPDATE SET
+		   requests = requests + excluded.requests,
+		   cost_micros = cost_micros + excluded.cost_micros`,
+		keyID, userID, formatDay(at), requests, costMicros)
+	return err
+}
+
+func budgetMonthBounds(at time.Time) (dayStr, monthStart, nextMonthStart string) {
+	u := at.UTC()
+	dayStr = u.Format("2006-01-02")
+	ms := time.Date(u.Year(), u.Month(), 1, 0, 0, 0, 0, time.UTC)
+	monthStart = ms.Format("2006-01-02")
+	nextMonthStart = ms.AddDate(0, 1, 0).Format("2006-01-02")
+	return dayStr, monthStart, nextMonthStart
+}
+
+func (s *SQLiteStore) KeyBudgetSpend(ctx context.Context, keyID string, at time.Time) (KeySpend, error) {
+	dayStr, monthStart, nextMonthStart := budgetMonthBounds(at)
+	var out KeySpend
+	err := s.db.QueryRowContext(ctx,
+		`SELECT
+			COALESCE(SUM(CASE WHEN day = ? THEN requests ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN day = ? THEN cost_micros ELSE 0 END), 0),
+			COALESCE(SUM(requests), 0),
+			COALESCE(SUM(cost_micros), 0)
+		 FROM key_budget_usage_daily
+		 WHERE key_id = ? AND day >= ? AND day < ?`,
+		dayStr, dayStr, keyID, monthStart, nextMonthStart).
+		Scan(&out.DayRequests, &out.DayCostMicros, &out.MonthRequests, &out.MonthCostMicros)
+	if err != nil {
+		return KeySpend{}, err
+	}
+	return out, nil
+}
+
+func (s *SQLiteStore) BudgetSpendForUser(ctx context.Context, userID string, at time.Time) (map[string]KeySpend, error) {
+	dayStr, monthStart, nextMonthStart := budgetMonthBounds(at)
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT key_id,
+			COALESCE(SUM(CASE WHEN day = ? THEN requests ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN day = ? THEN cost_micros ELSE 0 END), 0),
+			COALESCE(SUM(requests), 0),
+			COALESCE(SUM(cost_micros), 0)
+		 FROM key_budget_usage_daily
+		 WHERE user_id = ? AND day >= ? AND day < ?
+		 GROUP BY key_id`,
+		dayStr, dayStr, userID, monthStart, nextMonthStart)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]KeySpend{}
+	for rows.Next() {
+		var keyID string
+		var sp KeySpend
+		if err := rows.Scan(&keyID, &sp.DayRequests, &sp.DayCostMicros, &sp.MonthRequests, &sp.MonthCostMicros); err != nil {
+			return nil, err
+		}
+		out[keyID] = sp
 	}
 	return out, rows.Err()
 }

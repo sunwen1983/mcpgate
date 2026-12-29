@@ -252,6 +252,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/keys/{id}/revoke", s.requireAPISession(s.handleRevokeKey))
 	s.mux.HandleFunc("GET /api/v1/keys/{id}/policy", s.requireAPISession(s.handleGetKeyPolicy))
 	s.mux.HandleFunc("PUT /api/v1/keys/{id}/policy", s.requireAPISession(s.handlePutKeyPolicy))
+	s.mux.HandleFunc("GET /api/v1/keys/{id}/budget", s.requireAPISession(s.handleGetKeyBudget))
+	s.mux.HandleFunc("PUT /api/v1/keys/{id}/budget", s.requireAPISession(s.handlePutKeyBudget))
+	s.mux.HandleFunc("GET /api/v1/budgets", s.requireAPISession(s.handleListBudgets))
 
 	s.mux.HandleFunc("GET /api/v1/receipts", s.requireAPISession(s.handleListReceipts))
 

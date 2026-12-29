@@ -31,6 +31,7 @@ type MemStore struct {
 	alertDeliveries map[string]*AlertDelivery
 	jobRuns         map[string]*JobRun
 	receipts        map[string][]*Receipt // userID -> append-only receipts in seq ASC order
+	budgetSpend     map[keyUsageKey]*budgetSpendRow
 }
 
 type alertNaturalKey struct {
@@ -53,6 +54,12 @@ type keyUsageKey struct {
 type keyUsageRow struct {
 	userID                                                      string
 	calls, listCalls, errors, http5xx, rateLimited, wrongTenant int
+}
+
+type budgetSpendRow struct {
+	userID     string
+	requests   int64
+	costMicros int64
 }
 
 var _ Store = (*MemStore)(nil)
@@ -82,6 +89,7 @@ func NewMemStore(encKey []byte) *MemStore {
 		alertDeliveries: map[string]*AlertDelivery{},
 		jobRuns:         map[string]*JobRun{},
 		receipts:        map[string][]*Receipt{},
+		budgetSpend:     map[keyUsageKey]*budgetSpendRow{},
 	}
 }
 
@@ -252,6 +260,7 @@ func cloneAPIKey(k *APIKey) *APIKey {
 	}
 	cp := *k
 	cp.Policy = cloneToolPolicy(k.Policy)
+	cp.Budget = cloneKeyBudget(k.Budget)
 	cp.LastUsedAt = cloneTimePtr(k.LastUsedAt)
 	cp.RevokedAt = cloneTimePtr(k.RevokedAt)
 	return &cp
@@ -1304,6 +1313,85 @@ func (m *MemStore) ReceiptsForUser(ctx context.Context, userID, keyID string, li
 		out = append(out, cloneReceipt(r))
 		if limit > 0 && len(out) >= limit {
 			break
+		}
+	}
+	return out, nil
+}
+
+func (m *MemStore) UpdateAPIKeyBudget(ctx context.Context, userID, keyID string, budget KeyBudget) (*APIKey, error) {
+	norm := budget.Normalize()
+	if err := norm.Validate(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k, ok := m.keys[keyID]
+	if !ok || k.UserID != userID {
+		return nil, ErrNotFound
+	}
+	k.Budget = cloneKeyBudget(norm)
+	return cloneAPIKey(k), nil
+}
+
+func (m *MemStore) RecordKeyBudgetSpend(ctx context.Context, keyID, userID string, at time.Time, requests, costMicros int64) error {
+	if keyID == "" || userID == "" {
+		return nil
+	}
+	day := formatDay(at)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	kk := keyUsageKey{keyID: keyID, day: day}
+	row, ok := m.budgetSpend[kk]
+	if !ok {
+		row = &budgetSpendRow{userID: userID}
+		m.budgetSpend[kk] = row
+	}
+	row.requests += requests
+	row.costMicros += costMicros
+	return nil
+}
+
+func (m *MemStore) KeyBudgetSpend(ctx context.Context, keyID string, at time.Time) (KeySpend, error) {
+	dayStr := formatDay(at)
+	monthPrefix := dayStr[:7] + "-"
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out KeySpend
+	for kk, row := range m.budgetSpend {
+		if kk.keyID != keyID {
+			continue
+		}
+		if len(kk.day) >= 8 && kk.day[:8] == monthPrefix {
+			out.MonthRequests += row.requests
+			out.MonthCostMicros += row.costMicros
+		}
+		if kk.day == dayStr {
+			out.DayRequests += row.requests
+			out.DayCostMicros += row.costMicros
+		}
+	}
+	return out, nil
+}
+
+func (m *MemStore) BudgetSpendForUser(ctx context.Context, userID string, at time.Time) (map[string]KeySpend, error) {
+	dayStr := formatDay(at)
+	monthPrefix := dayStr[:7] + "-"
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := map[string]KeySpend{}
+	for kk, row := range m.budgetSpend {
+		if row.userID != userID {
+			continue
+		}
+		if len(kk.day) >= 8 && kk.day[:8] == monthPrefix {
+			sp := out[kk.keyID]
+			sp.MonthRequests += row.requests
+			sp.MonthCostMicros += row.costMicros
+			if kk.day == dayStr {
+				sp.DayRequests += row.requests
+				sp.DayCostMicros += row.costMicros
+			}
+			out[kk.keyID] = sp
 		}
 	}
 	return out, nil

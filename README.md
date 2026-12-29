@@ -107,6 +107,40 @@ with no model in the allow/deny path:
   - `GET /api/v1/receipts` (optional `key_id` and `limit` query params;
     returns `receipts` and `chain_valid`)
 
+### CostGate: per-API-key spend budgets and circuit breaker
+
+mcpgate Cloud also supports optional per-API-key spend budgets enforced
+deterministically on the same `tools/call` gatekeeper seam (with zero
+behavior change when no budget is configured on a key):
+
+- **Budget caps per API key:** `daily_request_cap`,
+  `monthly_request_cap`, `daily_cost_cap_usd`, and
+  `monthly_cost_cap_usd` (UTC day/month windows; `0` disables a cap).
+- **Estimated per-tool cost table:** Configure exact tool names or glob
+  patterns in `tool_costs` (e.g. `{"web_search": 0.05, "code_*": 0.10}`)
+  and an optional `default_tool_cost_usd`. Unmatched tools fall back to
+  a documented default estimate of **`$0.001` per `tools/call`** (all
+  cost values are configurable estimates, not provider billing invoices).
+- **Circuit breaker & warning thresholds:**
+  - **80% warning:** Allowed calls that reach ≥80% of any active cap
+    attach `X-Mcpgate-Budget-Status: warning` and
+    `X-Mcpgate-Budget-Warning` response headers and append a
+    `budget_warn` receipt.
+  - **100% hard deny:** Calls when a cap is exhausted (or when the call's
+    estimated cost would exceed a cap) are blocked with HTTP `429`,
+    JSON-RPC error `-32005`, `X-Mcpgate-Budget-Status: exceeded`, and a
+    `budget_deny` receipt — **winning even over an explicit policy
+    `allow` rule**.
+- **Burn-rate projection & receipts:** Budget decisions (`budget_warn`
+  and `budget_deny`) are appended to the existing SHA-256 hash-chained
+  receipt log (`VerifyReceiptChain` validates mixed policy + budget
+  receipts). The dashboard and API compute live burn rate and projected
+  exhaustion time from current period spend vs remaining budget.
+- **API & Dashboard:** Inspect budget cards (used/limit bar and
+  projected exhaustion) and edit key budgets in `/dashboard` or via:
+  - `GET /api/v1/keys/{id}/budget` and `PUT /api/v1/keys/{id}/budget`
+  - `GET /api/v1/budgets`
+
 ## Try it in 30 seconds
 
 ![mcpgate demo: a 401 without an API key, cache MISS then HIT, a tools/call, rate-limit 429s, and /healthz plus /metrics](docs/demo.gif)

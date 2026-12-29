@@ -6,6 +6,7 @@ import (
 	"html/template"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -526,6 +527,7 @@ var (
         <a href="#servers">Servers</a>
         <a href="#api-keys">API Keys</a>
         <a href="#policies">Policies</a>
+        <a href="#budgets">Budgets</a>
         <a href="#receipts">Receipts</a>
         <a href="#quickstart">Quickstart</a>
         <a href="#plans">Billing</a>
@@ -791,6 +793,78 @@ var (
   </div>
   {{else}}
   <div class="empty-state"><p>Create an active API key above to configure per-key tool policies.</p></div>
+  {{end}}
+</section>
+
+<section id="budgets">
+  <h2>Spend Budgets (Per API Key)</h2>
+  <p class="muted">Optional daily/monthly request and estimated cost caps per key (default estimate <code>$0.001</code>/call unless overridden). Reaching 80% emits a warning header and <code>budget_warn</code> receipt; 100% opens the hard circuit breaker (<code>-32005</code>, <code>budget_deny</code>).</p>
+  {{if .KeyBudgets}}
+  {{if .ConfiguredBudgets}}
+  <div class="cards" style="margin-bottom: 1rem;">
+    {{range .ConfiguredBudgets}}
+    <div class="card" data-budget-card-key-id="{{.KeyID}}">
+      <div class="card-head">
+        <h3>{{.KeyName}}</h3>
+        <span class="{{.StatusBadgeClass}}">{{.StatusLabel}}</span>
+      </div>
+      <div class="metric-line">Peak usage: <strong>{{.PeakSummary}}</strong></div>
+      <div class="quota-bar" role="progressbar" aria-valuenow="{{.PercentInt}}" aria-valuemin="0" aria-valuemax="100" aria-label="Budget utilization for {{.KeyName}}">
+        <div class="quota-bar-fill {{.BarClass}}" style="{{.BarWidthStyle}}"></div>
+      </div>
+      <div class="metric-line">Projected exhaustion: <strong>{{.ProjectedExhaustionText}}</strong></div>
+      {{if .BurnRateText}}<div class="metric-line">Burn rate: {{.BurnRateText}}</div>{{end}}
+      {{range .CapLines}}<div class="metric-line">{{.}}</div>{{end}}
+    </div>
+    {{end}}
+  </div>
+  {{end}}
+  <div class="card table-card"><div class="table-wrap"><table id="budgets-table">
+    <thead>
+      <tr>
+        <th>Key</th>
+        <th>Daily Req</th>
+        <th>Monthly Req</th>
+        <th>Daily USD</th>
+        <th>Monthly USD</th>
+        <th>Tool Costs (est.)</th>
+        <th>Status</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+    {{range .KeyBudgets}}
+      <tr data-budget-key-id="{{.KeyID}}">
+        <td>{{.KeyName}} <span class="muted">(<code>{{.KeyID}}</code>)</span></td>
+        <td>{{.DailyReqText}}</td>
+        <td>{{.MonthlyReqText}}</td>
+        <td>{{.DailyCostText}}</td>
+        <td>{{.MonthlyCostText}}</td>
+        <td>{{if .ToolCostsCSV}}<code>{{.ToolCostsCSV}}</code>{{else}}<span class="muted">{{.DefaultCostLabel}}</span>{{end}}</td>
+        <td><span class="{{.StatusBadgeClass}}">{{.StatusLabel}}</span></td>
+        <td><button type="button" class="btn-sm" onclick="selectBudgetKey('{{.KeyID}}')">Edit</button></td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table></div></div>
+  <div class="card form-card">
+    <form id="budget-form" class="form-row" onsubmit="saveKeyBudget(event)">
+      <select name="key_id" id="budget-key-select" aria-label="API key" onchange="syncBudgetInputs()">
+        {{range .KeyBudgets}}
+        <option value="{{.KeyID}}" data-daily-req="{{.DailyReqInput}}" data-monthly-req="{{.MonthlyReqInput}}" data-daily-cost="{{.DailyCostInput}}" data-monthly-cost="{{.MonthlyCostInput}}" data-default-cost="{{.DefaultCostInput}}" data-tool-costs="{{.ToolCostsCSV}}">{{.KeyName}} ({{.KeyID}})</option>
+        {{end}}
+      </select>
+      <input name="daily_request_cap" id="budget-daily-req" type="number" min="0" step="1" placeholder="daily req cap (0 = off)">
+      <input name="monthly_request_cap" id="budget-monthly-req" type="number" min="0" step="1" placeholder="monthly req cap (0 = off)">
+      <input name="daily_cost_cap_usd" id="budget-daily-cost" type="number" min="0" step="0.001" placeholder="daily USD cap (0 = off)">
+      <input name="monthly_cost_cap_usd" id="budget-monthly-cost" type="number" min="0" step="0.001" placeholder="monthly USD cap (0 = off)">
+      <input name="default_tool_cost_usd" id="budget-default-cost" type="number" min="0" step="0.0001" placeholder="default $/call (0.001 est.)">
+      <input name="tool_costs" id="budget-tool-costs" class="input-grow" placeholder="tool costs (e.g. web_search=0.05, code_*=0.10)">
+      <button type="submit" class="primary">Save budget</button>
+    </form>
+  </div>
+  {{else}}
+  <div class="empty-state"><p>Create an active API key above to configure per-key spend budgets.</p></div>
   {{end}}
 </section>
 
@@ -1137,6 +1211,77 @@ async function saveKeyPolicy(e) {
   if (data) location.reload();
 }
 syncPolicyInputs();
+function parseToolCostsCSV(raw) {
+  var out = {};
+  if (!raw) return out;
+  var parts = raw.split(',');
+  for (var i = 0; i < parts.length; i++) {
+    var entry = parts[i].trim();
+    if (!entry) continue;
+    var eq = entry.indexOf('=');
+    if (eq <= 0) {
+      throw new Error('Invalid tool cost entry "' + entry + '": expected tool=usd (e.g. web_search=0.05)');
+    }
+    var name = entry.slice(0, eq).trim();
+    var val = parseFloat(entry.slice(eq + 1).trim());
+    if (!name || isNaN(val) || val < 0) {
+      throw new Error('Invalid tool cost entry "' + entry + '"');
+    }
+    out[name] = val;
+  }
+  return out;
+}
+function syncBudgetInputs() {
+  var sel = document.getElementById('budget-key-select');
+  if (!sel || sel.selectedIndex < 0) return;
+  var opt = sel.options[sel.selectedIndex];
+  var fields = [
+    ['budget-daily-req', 'data-daily-req'],
+    ['budget-monthly-req', 'data-monthly-req'],
+    ['budget-daily-cost', 'data-daily-cost'],
+    ['budget-monthly-cost', 'data-monthly-cost'],
+    ['budget-default-cost', 'data-default-cost'],
+    ['budget-tool-costs', 'data-tool-costs']
+  ];
+  for (var i = 0; i < fields.length; i++) {
+    var el = document.getElementById(fields[i][0]);
+    if (el) el.value = opt.getAttribute(fields[i][1]) || '';
+  }
+}
+function selectBudgetKey(id) {
+  var sel = document.getElementById('budget-key-select');
+  if (!sel) return;
+  sel.value = id;
+  syncBudgetInputs();
+  var daily = document.getElementById('budget-daily-req');
+  if (daily) daily.focus();
+}
+async function saveKeyBudget(e) {
+  e.preventDefault();
+  var fd = new FormData(e.target);
+  var keyID = fd.get('key_id');
+  if (!keyID) return;
+  var numInt = function(v) { var n = parseInt(String(v || '').trim(), 10); return isNaN(n) ? 0 : n; };
+  var numFloat = function(v) { var n = parseFloat(String(v || '').trim()); return isNaN(n) ? 0 : n; };
+  var toolCosts;
+  try {
+    toolCosts = parseToolCostsCSV(fd.get('tool_costs'));
+  } catch (err) {
+    showFlash(err.message, true);
+    return;
+  }
+  var payload = {
+    daily_request_cap: numInt(fd.get('daily_request_cap')),
+    monthly_request_cap: numInt(fd.get('monthly_request_cap')),
+    daily_cost_cap_usd: numFloat(fd.get('daily_cost_cap_usd')),
+    monthly_cost_cap_usd: numFloat(fd.get('monthly_cost_cap_usd')),
+    default_tool_cost_usd: numFloat(fd.get('default_tool_cost_usd')),
+    tool_costs: toolCosts
+  };
+  var data = await apiCall('PUT', '/api/v1/keys/' + encodeURIComponent(keyID) + '/budget', payload);
+  if (data) location.reload();
+}
+syncBudgetInputs();
 async function ackAlert(id) {
   var data = await apiCall('POST', '/api/v1/alerts/' + encodeURIComponent(id) + '/ack', {});
   if (data) location.reload();
@@ -1762,6 +1907,165 @@ type keyPolicyRowView struct {
 	ConfirmCSV string
 }
 
+type keyBudgetView struct {
+	KeyID                   string
+	KeyName                 string
+	Configured              bool
+	StatusLabel             string
+	StatusBadgeClass        string
+	BarClass                string
+	BarWidthStyle           template.CSS
+	PercentInt              int
+	PercentText             string
+	PeakSummary             string
+	ProjectedExhaustionText string
+	BurnRateText            string
+	CapLines                []string
+	DailyReqText            string
+	MonthlyReqText          string
+	DailyCostText           string
+	MonthlyCostText         string
+	DailyReqInput           string
+	MonthlyReqInput         string
+	DailyCostInput          string
+	MonthlyCostInput        string
+	DefaultCostInput        string
+	DefaultCostLabel        string
+	ToolCostsCSV            string
+}
+
+func formatToolCostsCSV(costs map[string]float64) string {
+	if len(costs) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(costs))
+	for k := range costs {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, k := range names {
+		parts = append(parts, fmt.Sprintf("%s=%s", k, strconv.FormatFloat(costs[k], 'f', -1, 64)))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatUSDCompact(v float64) string {
+	if v > 0 && v < 0.01 {
+		return fmt.Sprintf("$%.4f", v)
+	}
+	return fmt.Sprintf("$%.2f", v)
+}
+
+func formatCapSummary(c cloud.BudgetCapStatus) string {
+	label := strings.ReplaceAll(c.Name, "_", " ")
+	if c.Unit == "usd" {
+		return fmt.Sprintf("%s: %s / %s (%.1f%%)", label, formatUSDCompact(c.Used), formatUSDCompact(c.Limit), c.PercentUsed)
+	}
+	return fmt.Sprintf("%s: %s / %s (%.1f%%)", label, formatInt(int64(math.Round(c.Used))), formatInt(int64(math.Round(c.Limit))), c.PercentUsed)
+}
+
+func buildKeyBudgetViews(keys []*cloud.APIKey, spendByKey map[string]cloud.KeySpend, now time.Time) (all []keyBudgetView, configured []keyBudgetView) {
+	for _, k := range keys {
+		if k.Revoked() {
+			continue
+		}
+		sp := spendByKey[k.ID]
+		proj := k.Budget.Project(sp, now)
+
+		v := keyBudgetView{
+			KeyID:           k.ID,
+			KeyName:         k.Name,
+			Configured:      proj.Configured,
+			StatusLabel:     "off",
+			StatusBadgeClass: "status-badge",
+			BarClass:        "quota-ok",
+			DailyReqText:    "—",
+			MonthlyReqText:  "—",
+			DailyCostText:    "—",
+			MonthlyCostText:  "—",
+			DefaultCostLabel: fmt.Sprintf("default (%s)", formatUSDCompact(k.Budget.EffectiveDefaultToolCostUSD())),
+			ToolCostsCSV:     formatToolCostsCSV(k.Budget.ToolCosts),
+		}
+		if k.Budget.DailyRequestCap > 0 {
+			v.DailyReqText = fmt.Sprintf("%s / %s", formatInt(sp.DayRequests), formatInt(k.Budget.DailyRequestCap))
+			v.DailyReqInput = strconv.FormatInt(k.Budget.DailyRequestCap, 10)
+		}
+		if k.Budget.MonthlyRequestCap > 0 {
+			v.MonthlyReqText = fmt.Sprintf("%s / %s", formatInt(sp.MonthRequests), formatInt(k.Budget.MonthlyRequestCap))
+			v.MonthlyReqInput = strconv.FormatInt(k.Budget.MonthlyRequestCap, 10)
+		}
+		if k.Budget.DailyCostCapUSD > 0 {
+			v.DailyCostText = fmt.Sprintf("%s / %s", formatUSDCompact(cloud.MicrosToUSD(sp.DayCostMicros)), formatUSDCompact(k.Budget.DailyCostCapUSD))
+			v.DailyCostInput = strconv.FormatFloat(k.Budget.DailyCostCapUSD, 'f', -1, 64)
+		}
+		if k.Budget.MonthlyCostCapUSD > 0 {
+			v.MonthlyCostText = fmt.Sprintf("%s / %s", formatUSDCompact(cloud.MicrosToUSD(sp.MonthCostMicros)), formatUSDCompact(k.Budget.MonthlyCostCapUSD))
+			v.MonthlyCostInput = strconv.FormatFloat(k.Budget.MonthlyCostCapUSD, 'f', -1, 64)
+		}
+		if k.Budget.DefaultToolCost > 0 {
+			v.DefaultCostInput = strconv.FormatFloat(k.Budget.DefaultToolCost, 'f', -1, 64)
+		}
+
+		if proj.Configured {
+			clamped := proj.MaxPercentUsed
+			if clamped < 0 {
+				clamped = 0
+			}
+			if clamped > 100 {
+				clamped = 100
+			}
+			v.PercentInt = int(math.Round(clamped))
+			v.PercentText = fmt.Sprintf("%.1f%%", proj.MaxPercentUsed)
+			v.BarWidthStyle = template.CSS(fmt.Sprintf("width: %.1f%%;", clamped))
+
+			switch proj.Status {
+			case "exhausted":
+				v.StatusLabel = "exhausted"
+				v.StatusBadgeClass = "health-badge health-down"
+				v.BarClass = "quota-exhausted"
+			case "warning":
+				v.StatusLabel = "warning"
+				v.StatusBadgeClass = "health-badge health-degraded"
+				v.BarClass = "quota-warning"
+			default:
+				v.StatusLabel = "ok"
+				v.StatusBadgeClass = "status-badge status-active"
+				v.BarClass = "quota-ok"
+			}
+
+			for _, c := range proj.Caps {
+				line := formatCapSummary(c)
+				v.CapLines = append(v.CapLines, line)
+				if c.Name == proj.LimitingCap {
+					v.PeakSummary = line
+					if c.BurnRatePerHour > 0 {
+						if c.Unit == "usd" {
+							v.BurnRateText = fmt.Sprintf("$%.4f/hr", c.BurnRatePerHour)
+						} else {
+							v.BurnRateText = fmt.Sprintf("%.1f req/hr", c.BurnRatePerHour)
+						}
+					}
+				}
+			}
+
+			switch {
+			case proj.Status == "exhausted":
+				v.ProjectedExhaustionText = "Exhausted now — circuit breaker open"
+			case proj.ProjectedExhaustionAt != nil && proj.ExhaustsBeforeReset:
+				v.ProjectedExhaustionText = proj.ProjectedExhaustionAt.UTC().Format("2006-01-02 15:04 UTC") + " (before reset)"
+			case proj.ProjectedExhaustionAt != nil:
+				v.ProjectedExhaustionText = proj.ProjectedExhaustionAt.UTC().Format("2006-01-02 15:04 UTC") + " (after reset — on track)"
+			default:
+				v.ProjectedExhaustionText = "No burn yet"
+			}
+			configured = append(configured, v)
+		}
+		all = append(all, v)
+	}
+	return all, configured
+}
+
 type receiptRowView struct {
 	TimestampText string
 	KeyID         string
@@ -1796,9 +2100,9 @@ func buildReceiptRows(receipts []*cloud.Receipt) []receiptRowView {
 	for _, r := range receipts {
 		badge := "status-badge status-active"
 		switch r.Decision {
-		case cloud.DecisionDeny:
+		case cloud.DecisionDeny, cloud.DecisionBudgetDeny:
 			badge = "health-badge health-down"
-		case cloud.DecisionConfirm:
+		case cloud.DecisionConfirm, cloud.DecisionBudgetWarn:
 			badge = "health-badge health-degraded"
 		}
 		short := r.Hash
@@ -2237,6 +2541,13 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to load dashboard", http.StatusInternalServerError)
 		return
 	}
+	budgetSpendByKey, err := s.store.BudgetSpendForUser(ctx, user.ID, nowUTC)
+	if err != nil {
+		s.logger.Error("dashboard load budget spend failed", "user_id", user.ID, "error", err)
+		http.Error(w, "failed to load dashboard", http.StatusInternalServerError)
+		return
+	}
+	keyBudgets, configuredBudgets := buildKeyBudgetViews(keys, budgetSpendByKey, nowUTC)
 	plan := cloud.PlanFor(user.Plan)
 	quotaView := buildQuotaCardView(usage.Month)
 	bannerAlerts, alertHistory := buildAlertViews(tenantAlerts, plan.MonthlyCallQuota, quotaView.ResetText)
@@ -2269,6 +2580,8 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		"UsageServers":          buildServerUsageRows(usageServers.Servers),
 		"UsageKeys":             buildKeyUsageRows(usageKeys.Keys),
 		"KeyPolicies":           buildKeyPolicyRows(keys),
+		"KeyBudgets":            keyBudgets,
+		"ConfiguredBudgets":     configuredBudgets,
 		"Receipts":              buildReceiptRows(recentReceipts),
 		"ReceiptsChainValid":    receiptsChainValid,
 		"UnattributedCalls":     usageServers.Unattributed.Calls,

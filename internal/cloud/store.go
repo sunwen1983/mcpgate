@@ -73,6 +73,7 @@ type APIKey struct {
 	RateRPS    float64
 	RateBurst  int
 	Policy     ToolPolicy
+	Budget     KeyBudget
 	CreatedAt  time.Time
 	LastUsedAt *time.Time
 	RevokedAt  *time.Time
@@ -272,6 +273,20 @@ type Store interface {
 	// exist or belongs to another user, or ErrInvalidPolicy if any glob
 	// pattern is malformed.
 	UpdateAPIKeyPolicy(ctx context.Context, userID, keyID string, policy ToolPolicy) (*APIKey, error)
+	// UpdateAPIKeyBudget validates and persists the per-key spend budget
+	// for keyID owned by userID. Returns ErrNotFound if keyID does not
+	// exist or belongs to another user, or ErrInvalidBudget if any cap or
+	// tool cost entry is invalid.
+	UpdateAPIKeyBudget(ctx context.Context, userID, keyID string, budget KeyBudget) (*APIKey, error)
+	// RecordKeyBudgetSpend atomically increments the UTC-day request and
+	// estimated-cost (microdollar) counters for keyID in key_budget_usage_daily.
+	RecordKeyBudgetSpend(ctx context.Context, keyID, userID string, at time.Time, requests, costMicros int64) error
+	// KeyBudgetSpend returns keyID's accumulated UTC-day and UTC-month spend
+	// at time at. Missing rows read as zero KeySpend.
+	KeyBudgetSpend(ctx context.Context, keyID string, at time.Time) (KeySpend, error)
+	// BudgetSpendForUser returns per-key UTC-day and UTC-month spend at time at
+	// for all keys belonging to userID that have recorded budget spend in that month.
+	BudgetSpendForUser(ctx context.Context, userID string, at time.Time) (map[string]KeySpend, error)
 
 	// AppendReceipt appends a hash-chained evidence receipt to userID's
 	// append-only log, computing Seq, PrevHash, ID, and Hash atomically.
