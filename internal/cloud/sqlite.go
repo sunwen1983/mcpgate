@@ -45,6 +45,7 @@ var schema = []string{
 		denied_tools TEXT NOT NULL DEFAULT '[]',
 		confirm_required_tools TEXT NOT NULL DEFAULT '[]',
 		budget_json TEXT NOT NULL DEFAULT '{}',
+		secret_policy_json TEXT NOT NULL DEFAULT '{}',
 		created_at TEXT NOT NULL,
 		last_used_at TEXT,
 		revoked_at TEXT
@@ -243,6 +244,7 @@ func Open(path string, encKey []byte) (*SQLiteStore, error) {
 		{"api_keys", "denied_tools", "TEXT NOT NULL DEFAULT '[]'"},
 		{"api_keys", "confirm_required_tools", "TEXT NOT NULL DEFAULT '[]'"},
 		{"api_keys", "budget_json", "TEXT NOT NULL DEFAULT '{}'"},
+		{"api_keys", "secret_policy_json", "TEXT NOT NULL DEFAULT '{}'"},
 	} {
 		if err := ensureColumn(db, col.table, col.name, col.def); err != nil {
 			db.Close()
@@ -499,10 +501,10 @@ func (s *SQLiteStore) CreateAPIKey(ctx context.Context, userID, name string) (st
 
 func scanAPIKey(row interface{ Scan(...any) error }) (*APIKey, error) {
 	var k APIKey
-	var allowedJSON, deniedJSON, confirmJSON, budgetJSON string
+	var allowedJSON, deniedJSON, confirmJSON, budgetJSON, secretPolicyJSON string
 	var created, lastUsed, revoked sql.NullString
 	if err := row.Scan(&k.ID, &k.UserID, &k.Name, &k.KeyHash, &k.KeyPrefix, &k.Scopes,
-		&k.RateRPS, &k.RateBurst, &allowedJSON, &deniedJSON, &confirmJSON, &budgetJSON, &created, &lastUsed, &revoked); err != nil {
+		&k.RateRPS, &k.RateBurst, &allowedJSON, &deniedJSON, &confirmJSON, &budgetJSON, &secretPolicyJSON, &created, &lastUsed, &revoked); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -518,6 +520,9 @@ func scanAPIKey(row interface{ Scan(...any) error }) (*APIKey, error) {
 		return nil, err
 	}
 	if err := unmarshalKeyBudget(budgetJSON, &k.Budget); err != nil {
+		return nil, err
+	}
+	if err := unmarshalSecretPolicy(secretPolicyJSON, &k.SecretPolicy); err != nil {
 		return nil, err
 	}
 	t, err := parseTime(created.String)
@@ -570,7 +575,7 @@ func marshalStringSlice(in []string) (string, error) {
 	return string(b), nil
 }
 
-const apiKeySelectCols = `id, user_id, name, key_hash, key_prefix, scopes, rate_rps, rate_burst, allowed_tools, denied_tools, confirm_required_tools, budget_json, created_at, last_used_at, revoked_at`
+const apiKeySelectCols = `id, user_id, name, key_hash, key_prefix, scopes, rate_rps, rate_burst, allowed_tools, denied_tools, confirm_required_tools, budget_json, secret_policy_json, created_at, last_used_at, revoked_at`
 
 func (s *SQLiteStore) KeysForUser(ctx context.Context, userID string) ([]*APIKey, error) {
 	rows, err := s.db.QueryContext(ctx,
@@ -1886,6 +1891,52 @@ func (s *SQLiteStore) UpdateAPIKeyBudget(ctx context.Context, userID, keyID stri
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE api_keys SET budget_json = ? WHERE id = ? AND user_id = ?`,
 		budgetJSON, keyID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireRowsAffected(res); err != nil {
+		return nil, err
+	}
+	return scanAPIKey(s.db.QueryRowContext(ctx,
+		`SELECT `+apiKeySelectCols+` FROM api_keys WHERE id = ? AND user_id = ?`, keyID, userID))
+}
+
+func marshalSecretPolicy(p SecretPolicy) (string, error) {
+	if !p.IsEnabled() {
+		return "{}", nil
+	}
+	raw, err := json.Marshal(p.Normalize())
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func unmarshalSecretPolicy(raw string, dst *SecretPolicy) error {
+	if raw == "" || raw == "{}" {
+		*dst = SecretPolicy{}
+		return nil
+	}
+	var p SecretPolicy
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return err
+	}
+	*dst = p.Normalize()
+	return nil
+}
+
+func (s *SQLiteStore) UpdateAPIKeySecretPolicy(ctx context.Context, userID, keyID string, policy SecretPolicy) (*APIKey, error) {
+	norm := policy.Normalize()
+	if err := norm.Validate(); err != nil {
+		return nil, err
+	}
+	policyJSON, err := marshalSecretPolicy(norm)
+	if err != nil {
+		return nil, err
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE api_keys SET secret_policy_json = ? WHERE id = ? AND user_id = ?`,
+		policyJSON, keyID, userID)
 	if err != nil {
 		return nil, err
 	}

@@ -260,6 +260,16 @@ func (f *fakeBackend) NotificationCount() int {
 	return f.notifCount
 }
 
+func (f *fakeBackend) LastNotification() backend.Request {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.notified) == 0 {
+		return backend.Request{}
+	}
+	last := f.notified[len(f.notified)-1]
+	return backend.Request{Method: last.method, Params: last.params}
+}
+
 func testConfig() *config.Config {
 	return &config.Config{
 		Listen: ":0",

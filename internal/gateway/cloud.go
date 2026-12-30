@@ -487,15 +487,19 @@ func (g *Gateway) operatorOnly(h http.Handler) http.Handler {
 	})
 }
 
-// Gatekeeper confirmation header, CostGate budget warning headers, and
-// JSON-RPC error codes for per-key tool policies and budgets in cloud mode.
+// Gatekeeper confirmation header, CostGate budget warning headers, SecretGate
+// headers/fields, and JSON-RPC error codes for per-key policies in cloud mode.
 const (
 	ConfirmHeader                    = "X-Mcpgate-Confirm"
 	BudgetWarningHeader              = "X-Mcpgate-Budget-Warning"
 	BudgetStatusHeader               = "X-Mcpgate-Budget-Status"
+	SecretStatusHeader               = "X-Mcpgate-Secret-Status"
+	SecretWarningHeader              = "X-Mcpgate-Secret-Warning"
+	SecretWarningField               = "_mcpgate_secret_warning"
 	JSONRPCErrorPolicyDenied         = -32003
 	JSONRPCErrorConfirmationRequired = -32004
 	JSONRPCErrorBudgetExceeded       = -32005
+	JSONRPCErrorSecretBlocked        = -32006
 )
 
 func requestConfirmed(r *http.Request) bool {
@@ -519,36 +523,94 @@ func (g *Gateway) appendPolicyReceipt(w http.ResponseWriter, r *http.Request, lo
 	return true
 }
 
-// enforceCloudToolPolicy evaluates the API key's tool policy and (when
-// configured) CostGate spend budget for a cloud-mode tools/call, appends an
-// evidence receipt to the hash-chained audit log, and writes the JSON-RPC
-// error response if blocked. Returns true if the call is allowed to proceed.
-// When no budget is configured on the key, behavior is identical to policy-only
-// enforcement.
-func (g *Gateway) enforceCloudToolPolicy(w http.ResponseWriter, r *http.Request, log *slog.Logger, key *cloud.APIKey, serverName, tool string, id any) bool {
+func applyArgSecretEffects(w http.ResponseWriter, log *slog.Logger, tool string, mode cloud.SecretMode, findings []cloud.SecretFinding) {
+	if len(findings) == 0 {
+		return
+	}
+	detectors := cloud.FormatSecretDetectorList(findings)
+	switch mode {
+	case cloud.SecretModeRedact:
+		w.Header().Set(SecretStatusHeader, "redacted")
+		log.Info("secret redacted", "tool", tool, "location", "arguments", "detectors", detectors)
+	case cloud.SecretModeWarn:
+		w.Header().Set(SecretStatusHeader, "warning")
+		w.Header().Set(SecretWarningHeader, cloud.FormatSecretWarning("arguments", findings))
+		log.Info("secret warning", "tool", tool, "location", "arguments", "detectors", detectors)
+	}
+}
+
+// enforceCloudToolPolicy evaluates the API key's tool policy, SecretGate
+// argument policy (when enabled), and CostGate spend budget (when configured)
+// for a cloud-mode tools/call, appends an evidence receipt to the hash-chained
+// audit log, and writes the JSON-RPC error response if blocked. Returns any
+// argument secret findings and true if the call is allowed to proceed.
+// When neither budget nor secret policy is configured, behavior is identical
+// to tool-policy-only enforcement.
+func (g *Gateway) enforceCloudToolPolicy(w http.ResponseWriter, r *http.Request, log *slog.Logger, key *cloud.APIKey, serverName, tool string, req *backend.Request, id any) ([]cloud.SecretFinding, bool) {
 	res := key.Policy.Evaluate(tool, requestConfirmed(r))
 
 	if res.Decision != cloud.DecisionAllow {
 		if !g.appendPolicyReceipt(w, r, log, key, serverName, tool, res.Decision, res.Rule, g.now(), id) {
-			return false
+			return nil, false
 		}
 		if res.Decision == cloud.DecisionConfirm {
 			metrics.RequestsTotal.WithLabelValues(serverName, "tools/call", "rejected").Inc()
 			log.Info("request rejected", "reason", "confirmation_required", "tool", tool, "rule", res.Rule)
 			writeRPCError(w, http.StatusForbidden, id, JSONRPCErrorConfirmationRequired,
 				fmt.Sprintf("confirmation required for tool %q (rule: %s): retry with header %s: true", tool, res.Rule, ConfirmHeader))
-			return false
+			return nil, false
 		}
 		metrics.RequestsTotal.WithLabelValues(serverName, "tools/call", "rejected").Inc()
 		log.Info("request rejected", "reason", "policy_denied", "tool", tool, "rule", res.Rule)
 		writeRPCError(w, http.StatusForbidden, id, JSONRPCErrorPolicyDenied,
 			fmt.Sprintf("policy denied tool %q (rule: %s)", tool, res.Rule))
-		return false
+		return nil, false
+	}
+
+	// SecretGate argument scanning (when enabled on this key). Block mode
+	// wins over explicit policy allow and rejects before budget spend or
+	// backend forwarding. Raw secret values are never echoed or logged.
+	secretMode := key.SecretPolicy.EffectiveMode()
+	var argFindings []cloud.SecretFinding
+	if key.SecretPolicy.IsEnabled() && req != nil && req.Params != nil {
+		if args, ok := req.Params["arguments"]; ok && args != nil {
+			redacted, findings := cloud.ScanAndRedactValue("arguments", args, secretMode == cloud.SecretModeRedact)
+			argFindings = findings
+			if len(argFindings) > 0 {
+				if secretMode == cloud.SecretModeBlock {
+					rule := cloud.FormatSecretRule(argFindings)
+					if !g.appendPolicyReceipt(w, r, log, key, serverName, tool, cloud.DecisionSecretBlock, rule, g.now(), id) {
+						return nil, false
+					}
+					detectors := cloud.FormatSecretDetectorList(argFindings)
+					metrics.RequestsTotal.WithLabelValues(serverName, "tools/call", "rejected").Inc()
+					w.Header().Set(SecretStatusHeader, "blocked")
+					log.Info("request rejected", "reason", "secret_blocked", "tool", tool, "location", "arguments", "detectors", detectors)
+					writeRPCError(w, http.StatusForbidden, id, JSONRPCErrorSecretBlocked,
+						fmt.Sprintf("secret blocked in tool %q arguments (detector: %s)", tool, detectors))
+					return nil, false
+				}
+				if secretMode == cloud.SecretModeRedact {
+					req.Params["arguments"] = redacted
+				}
+			}
+		}
+	}
+
+	receiptDecision := res.Decision
+	receiptRule := res.Rule
+	if len(argFindings) > 0 {
+		receiptDecision = key.SecretPolicy.Decision()
+		receiptRule = cloud.FormatSecretRule(argFindings)
 	}
 
 	// Fast path: no budget configured -> zero behavior change.
 	if key.Budget.IsEmpty() {
-		return g.appendPolicyReceipt(w, r, log, key, serverName, tool, res.Decision, res.Rule, g.now(), id)
+		if !g.appendPolicyReceipt(w, r, log, key, serverName, tool, receiptDecision, receiptRule, g.now(), id) {
+			return nil, false
+		}
+		applyArgSecretEffects(w, log, tool, secretMode, argFindings)
+		return argFindings, true
 	}
 
 	// CostGate budget enforcement: serialize check + receipt + spend recording
@@ -562,39 +624,175 @@ func (g *Gateway) enforceCloudToolPolicy(w http.ResponseWriter, r *http.Request,
 	if err != nil {
 		log.Error("load key budget spend failed", "tool", tool, "error", err)
 		writeRPCError(w, http.StatusInternalServerError, id, -32603, "failed to evaluate budget")
-		return false
+		return nil, false
 	}
 	bres := key.Budget.Evaluate(spend, tool)
 
-	receiptDecision := res.Decision
-	receiptRule := res.Rule
-	if bres.Decision == cloud.DecisionBudgetDeny || bres.Decision == cloud.DecisionBudgetWarn {
-		receiptDecision = bres.Decision
-		receiptRule = bres.Rule
-	}
-
-	if !g.appendPolicyReceipt(w, r, log, key, serverName, tool, receiptDecision, receiptRule, now, id) {
-		return false
-	}
-
 	if bres.Decision == cloud.DecisionBudgetDeny {
+		if !g.appendPolicyReceipt(w, r, log, key, serverName, tool, bres.Decision, bres.Rule, now, id) {
+			return nil, false
+		}
 		metrics.RequestsTotal.WithLabelValues(serverName, "tools/call", "rejected").Inc()
 		w.Header().Set(BudgetStatusHeader, "exceeded")
 		log.Info("request rejected", "reason", "budget_exceeded", "tool", tool, "cap", bres.Cap, "rule", bres.Rule)
 		writeRPCError(w, http.StatusTooManyRequests, id, JSONRPCErrorBudgetExceeded,
 			fmt.Sprintf("budget exceeded for tool %q: %s", tool, bres.Message))
-		return false
+		return nil, false
+	}
+
+	if bres.Decision == cloud.DecisionBudgetWarn {
+		if !g.appendPolicyReceipt(w, r, log, key, serverName, tool, bres.Decision, bres.Rule, now, id) {
+			return nil, false
+		}
+		if len(argFindings) > 0 {
+			if !g.appendPolicyReceipt(w, r, log, key, serverName, tool, key.SecretPolicy.Decision(), cloud.FormatSecretRule(argFindings), now, id) {
+				return nil, false
+			}
+		}
+	} else {
+		if !g.appendPolicyReceipt(w, r, log, key, serverName, tool, receiptDecision, receiptRule, now, id) {
+			return nil, false
+		}
 	}
 
 	if err := g.cloudStore.RecordKeyBudgetSpend(r.Context(), key.ID, key.UserID, now, 1, bres.CostMicros); err != nil {
 		log.Error("record key budget spend failed", "tool", tool, "error", err)
 		writeRPCError(w, http.StatusInternalServerError, id, -32603, "failed to record budget spend")
-		return false
+		return nil, false
 	}
 	if bres.Decision == cloud.DecisionBudgetWarn {
 		w.Header().Set(BudgetStatusHeader, "warning")
 		w.Header().Set(BudgetWarningHeader, bres.Message)
 		log.Info("budget warning threshold reached", "tool", tool, "cap", bres.Cap, "rule", bres.Rule)
+	}
+	applyArgSecretEffects(w, log, tool, secretMode, argFindings)
+	return argFindings, true
+}
+
+// enforceCloudResponseSecrets scans a cloud-mode tools/call response for
+// secrets under the key's SecretPolicy (when enabled). In block mode a matched
+// response is rejected before leaving the gateway (HTTP 403 / JSON-RPC -32006
+// on single responses, or JSON-RPC -32006 event on SSE streams); in redact
+// mode matched spans are replaced with [REDACTED:<type>]; in warn mode the
+// response is allowed with SecretStatusHeader, SecretWarningHeader, and
+// SecretWarningField combining any argument and response findings. Returns
+// false when it has already written an HTTP error response.
+func (g *Gateway) enforceCloudResponseSecrets(w http.ResponseWriter, r *http.Request, log *slog.Logger, key *cloud.APIKey, serverName, tool string, id any, argFindings []cloud.SecretFinding, resp *backend.Response, streaming bool) bool {
+	if !g.cloudMode || key == nil || !key.SecretPolicy.IsEnabled() {
+		return true
+	}
+	mode := key.SecretPolicy.EffectiveMode()
+	var respFindings []cloud.SecretFinding
+	var redactedResult any
+	if resp.Error == nil && resp.Result != nil {
+		redactedResult, respFindings = cloud.ScanAndRedactValue("response", resp.Result, mode == cloud.SecretModeRedact)
+	}
+
+	if len(respFindings) > 0 {
+		rule := cloud.FormatSecretRule(respFindings)
+		detectors := cloud.FormatSecretDetectorList(respFindings)
+		switch mode {
+		case cloud.SecretModeBlock:
+			if streaming {
+				if _, err := g.cloudStore.AppendReceipt(r.Context(), &cloud.Receipt{
+					UserID:    key.UserID,
+					KeyID:     key.ID,
+					Server:    serverName,
+					Tool:      tool,
+					Decision:  cloud.DecisionSecretBlock,
+					Rule:      rule,
+					Timestamp: g.now(),
+				}); err != nil {
+					log.Error("append policy receipt failed", "tool", tool, "decision", cloud.DecisionSecretBlock, "error", err)
+					resp.Result = nil
+					resp.Error = &backend.Error{Code: -32603, Message: "failed to record policy receipt"}
+					return true
+				}
+				log.Info("stream response rejected", "reason", "secret_blocked", "tool", tool, "location", "response", "detectors", detectors)
+				resp.Result = nil
+				resp.Error = &backend.Error{
+					Code:    JSONRPCErrorSecretBlocked,
+					Message: fmt.Sprintf("secret blocked in tool %q response (detector: %s)", tool, detectors),
+				}
+				return true
+			}
+			if !g.appendPolicyReceipt(w, r, log, key, serverName, tool, cloud.DecisionSecretBlock, rule, g.now(), id) {
+				return false
+			}
+			metrics.RequestsTotal.WithLabelValues(serverName, "tools/call", "rejected").Inc()
+			w.Header().Set(SecretStatusHeader, "blocked")
+			log.Info("response rejected", "reason", "secret_blocked", "tool", tool, "location", "response", "detectors", detectors)
+			writeRPCError(w, http.StatusForbidden, id, JSONRPCErrorSecretBlocked,
+				fmt.Sprintf("secret blocked in tool %q response (detector: %s)", tool, detectors))
+			return false
+
+		case cloud.SecretModeRedact:
+			if streaming {
+				if _, err := g.cloudStore.AppendReceipt(r.Context(), &cloud.Receipt{
+					UserID:    key.UserID,
+					KeyID:     key.ID,
+					Server:    serverName,
+					Tool:      tool,
+					Decision:  cloud.DecisionSecretRedact,
+					Rule:      rule,
+					Timestamp: g.now(),
+				}); err != nil {
+					log.Error("append policy receipt failed", "tool", tool, "decision", cloud.DecisionSecretRedact, "error", err)
+					resp.Result = nil
+					resp.Error = &backend.Error{Code: -32603, Message: "failed to record policy receipt"}
+					return true
+				}
+			} else if !g.appendPolicyReceipt(w, r, log, key, serverName, tool, cloud.DecisionSecretRedact, rule, g.now(), id) {
+				return false
+			}
+			if m, ok := redactedResult.(map[string]any); ok {
+				resp.Result = m
+			}
+			if !streaming {
+				w.Header().Set(SecretStatusHeader, "redacted")
+			}
+			log.Info("secret redacted", "tool", tool, "location", "response", "detectors", detectors)
+
+		case cloud.SecretModeWarn:
+			if streaming {
+				if _, err := g.cloudStore.AppendReceipt(r.Context(), &cloud.Receipt{
+					UserID:    key.UserID,
+					KeyID:     key.ID,
+					Server:    serverName,
+					Tool:      tool,
+					Decision:  cloud.DecisionSecretWarn,
+					Rule:      rule,
+					Timestamp: g.now(),
+				}); err != nil {
+					log.Error("append policy receipt failed", "tool", tool, "decision", cloud.DecisionSecretWarn, "error", err)
+				}
+			} else if !g.appendPolicyReceipt(w, r, log, key, serverName, tool, cloud.DecisionSecretWarn, rule, g.now(), id) {
+				return false
+			}
+			log.Info("secret warning", "tool", tool, "location", "response", "detectors", detectors)
+		}
+	}
+
+	if mode == cloud.SecretModeWarn && (len(argFindings) > 0 || len(respFindings) > 0) {
+		allFindings := make([]cloud.SecretFinding, 0, len(argFindings)+len(respFindings))
+		allFindings = append(allFindings, argFindings...)
+		allFindings = append(allFindings, respFindings...)
+		warnMsg := cloud.FormatSecretWarning("", allFindings)
+		if !streaming {
+			w.Header().Set(SecretStatusHeader, "warning")
+			w.Header().Set(SecretWarningHeader, warnMsg)
+		}
+		if resp.Error == nil {
+			cloned := make(map[string]any, len(resp.Result)+1)
+			for k, v := range resp.Result {
+				cloned[k] = v
+			}
+			cloned[SecretWarningField] = map[string]any{
+				"message":  warnMsg,
+				"findings": allFindings,
+			}
+			resp.Result = cloned
+		}
 	}
 	return true
 }

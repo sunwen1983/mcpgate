@@ -1210,7 +1210,7 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				if g.cloudMode && cloudKey != nil {
-					if !g.enforceCloudToolPolicy(w, r, log, cloudKey, backendName, name, nil) {
+					if _, ok := g.enforceCloudToolPolicy(w, r, log, cloudKey, backendName, name, req, nil); !ok {
 						return
 					}
 				}
@@ -1234,26 +1234,29 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 	// way when the client's scopes grant none of the tool's required
 	// scopes. tools/list filtering happens on the response path, so
 	// cached responses stay filtered too.
+	var argSecretFindings []cloud.SecretFinding
+	var toolCallName string
 	if req.Method == "tools/call" {
-		if name, _ := req.Params["name"].(string); name != "" && toolBlocked(snap.cfg.ToolFilter, name) {
+		toolCallName, _ = req.Params["name"].(string)
+		if toolCallName != "" && toolBlocked(snap.cfg.ToolFilter, toolCallName) {
 			metrics.RequestsTotal.WithLabelValues(backendName, req.Method, "rejected").Inc()
-			log.Info("request rejected", "reason", "tool_blocked", "tool", name)
+			log.Info("request rejected", "reason", "tool_blocked", "tool", toolCallName)
 			writeRPCError(w, http.StatusForbidden, id, -32602,
-				fmt.Sprintf("tool %q is not available", name))
+				fmt.Sprintf("tool %q is not available", toolCallName))
 			return
 		}
-		if name, _ := req.Params["name"].(string); name != "" && toolScopeDenied(cfg.ToolScopes, apiKey.Scopes, name) {
+		if toolCallName != "" && toolScopeDenied(cfg.ToolScopes, apiKey.Scopes, toolCallName) {
 			metrics.RequestsTotal.WithLabelValues(backendName, req.Method, "rejected").Inc()
-			log.Info("request rejected", "reason", "tool_scope_denied", "tool", name)
+			log.Info("request rejected", "reason", "tool_scope_denied", "tool", toolCallName)
 			writeRPCError(w, http.StatusForbidden, id, -32602,
-				fmt.Sprintf("tool %q requires a scope this client does not hold", name))
+				fmt.Sprintf("tool %q requires a scope this client does not hold", toolCallName))
 			return
 		}
-		if g.cloudMode && cloudKey != nil {
-			if name, _ := req.Params["name"].(string); name != "" {
-				if !g.enforceCloudToolPolicy(w, r, log, cloudKey, backendName, name, id) {
-					return
-				}
+		if g.cloudMode && cloudKey != nil && toolCallName != "" {
+			var ok bool
+			argSecretFindings, ok = g.enforceCloudToolPolicy(w, r, log, cloudKey, backendName, toolCallName, req, id)
+			if !ok {
+				return
 			}
 		}
 	}
@@ -1317,7 +1320,7 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 	sse := wantsSSE(r)
 	if sse {
 		if streamer, ok := snap.backend.(backend.Streamer); ok {
-			outcome := g.serveStream(w, r, log, snap, backendName, req, id, streamer, apiKey.Scopes, cfg.ToolScopes)
+			outcome := g.serveStream(w, r, log, snap, backendName, req, id, streamer, apiKey.Scopes, cfg.ToolScopes, cloudKey, toolCallName, argSecretFindings)
 			if outcome.counted {
 				g.recordOutcome(snap.tracker, usageUserID, usageServerID, usageKeyID, req.Method, outcome.isError, outcome.httpStatus, outcome.elapsed)
 			}
@@ -1346,6 +1349,12 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 				if req.Method == "tools/list" && resp.Error == nil && resp.Result != nil {
 					filterToolsList(snap.cfg.ToolFilter, &resp)
 					filterToolsListByScope(cfg.ToolScopes, apiKey.Scopes, &resp)
+				}
+				if req.Method == "tools/call" && g.cloudMode && cloudKey != nil && toolCallName != "" {
+					if !g.enforceCloudResponseSecrets(w, r, log, cloudKey, backendName, toolCallName, id, argSecretFindings, &resp, false) {
+						snap.breaker.ReleaseProbe()
+						return
+					}
 				}
 				// A cache hit consumed the breaker probe (the breaker
 				// check runs before the cache lookup) but proves
@@ -1438,6 +1447,11 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 		// filters the same way, so both paths agree.
 		filterToolsListByScope(cfg.ToolScopes, apiKey.Scopes, resp)
 	}
+	if req.Method == "tools/call" && g.cloudMode && cloudKey != nil && toolCallName != "" {
+		if !g.enforceCloudResponseSecrets(w, r, log, cloudKey, backendName, toolCallName, id, argSecretFindings, resp, false) {
+			return
+		}
+	}
 	encoded, err := json.Marshal(resp)
 	if err != nil {
 		log.Error("failed to encode response", "error", err)
@@ -1522,7 +1536,7 @@ type streamOutcome struct {
 // change. A client that disconnects mid-stream simply ends the
 // relay: the backend request is cancelled and nothing is recorded
 // against the breaker, because the backend did not fail.
-func (g *Gateway) serveStream(w http.ResponseWriter, r *http.Request, log *slog.Logger, snap backendSnapshot, backendName string, req *backend.Request, id any, streamer backend.Streamer, scopes []string, toolScopes map[string][]string) streamOutcome {
+func (g *Gateway) serveStream(w http.ResponseWriter, r *http.Request, log *slog.Logger, snap backendSnapshot, backendName string, req *backend.Request, id any, streamer backend.Streamer, scopes []string, toolScopes map[string][]string, cloudKey *cloud.APIKey, toolCallName string, argSecretFindings []cloud.SecretFinding) streamOutcome {
 	start := time.Now()
 	outcome := streamOutcome{}
 	stream, err := streamer.Stream(r.Context(), req)
@@ -1681,6 +1695,9 @@ func (g *Gateway) serveStream(w http.ResponseWriter, r *http.Request, log *slog.
 			if name, _ := req.Params["name"].(string); name != "" {
 				rewriteToolsCallResult(snap.cfg.ResponseRewrites, name, &resp)
 			}
+		}
+		if req.Method == "tools/call" && g.cloudMode && cloudKey != nil && toolCallName != "" {
+			g.enforceCloudResponseSecrets(w, r, log, cloudKey, backendName, toolCallName, id, argSecretFindings, &resp, true)
 		}
 		encoded, err := json.Marshal(resp)
 		if err != nil {

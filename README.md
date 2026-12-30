@@ -141,6 +141,52 @@ behavior change when no budget is configured on a key):
   - `GET /api/v1/keys/{id}/budget` and `PUT /api/v1/keys/{id}/budget`
   - `GET /api/v1/budgets`
 
+### SecretGate: per-API-key secret scanning and redaction
+
+mcpgate Cloud also supports deterministic per-API-key secret scanning on
+the `tools/call` gateway path (disabled by default with zero behavior
+change when a key's mode is `off`):
+
+- **Modes per API key:**
+  - `off` (default) — scanning disabled.
+  - `warn` — allows the call, attaches `X-Mcpgate-Secret-Status: warning`,
+    `X-Mcpgate-Secret-Warning` (on single HTTP responses), and
+    `_mcpgate_secret_warning` in the response result, and appends a
+    `secret_warn` receipt.
+  - `block` — rejects with HTTP `403`, JSON-RPC error `-32006`,
+    `X-Mcpgate-Secret-Status: blocked`, and a `secret_block` receipt.
+    Argument blocks reject before upstream forwarding (winning even over
+    an explicit policy `allow` rule); response blocks reject before the
+    payload leaves the gateway (on SSE streams, response blocks emit a
+    JSON-RPC `-32006` error event on the stream instead of HTTP `403`).
+  - `redact` — replaces each matched secret span in place with
+    `[REDACTED:<type>]` (e.g. `[REDACTED:aws_access_key]`,
+    `[REDACTED:stripe_key]`), attaches
+    `X-Mcpgate-Secret-Status: redacted` (on single HTTP responses), and
+    appends a `secret_redact` receipt.
+- **What is scanned:** Both `tools/call` **arguments** (before
+  forwarding to the backend) and `tools/call` **responses** (single JSON
+  responses and SSE streams, before returning to the client), walked
+  deterministically across nested objects and arrays. Built-in
+  deterministic detectors cover `aws_access_key`, `github_token`,
+  `stripe_key`, `openai_anthropic_key`, `private_key`, `jwt`, and
+  `high_entropy_assignment` — with no model in the scan or enforcement
+  path.
+- **Receipts never contain the secret:** SecretGate decisions
+  (`secret_warn`, `secret_block`, `secret_redact`) are appended to the
+  existing SHA-256 hash-chained receipt log and record only the detector
+  type, JSON path, and a truncated 8-hex-character (32-bit)
+  non-reversible SHA-256 fingerprint (`secret:<type>@<path>#<fp8>`). Raw
+  secret values never appear in receipts, logs, error messages, warning
+  headers, or the dashboard.
+- **API & Dashboard:** Configure per-key SecretGate modes and inspect
+  the recent secret events card in `/dashboard` or via
+  session-authenticated endpoints:
+  - `GET /api/v1/keys/{id}/secret-policy` and
+    `PUT /api/v1/keys/{id}/secret-policy`
+  - `GET /api/v1/secret-events` (optional `key_id` and `limit` query
+    params; returns `events` and `chain_valid`)
+
 ## Try it in 30 seconds
 
 ![mcpgate demo: a 401 without an API key, cache MISS then HIT, a tools/call, rate-limit 429s, and /healthz plus /metrics](docs/demo.gif)

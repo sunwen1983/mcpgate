@@ -6,6 +6,7 @@ import (
 	"html/template"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -360,6 +361,7 @@ var (
   .health-down { background: var(--danger-soft); color: var(--danger-text); border: 1px solid var(--danger-border); }
   .health-unknown { background: rgba(148, 163, 184, 0.12); color: var(--text-muted); border: 1px solid var(--border-strong); }
   .status-active { background: var(--success-soft); color: var(--success); border: 1px solid var(--success-border); }
+  .status-redact { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }
   .status-revoked { background: rgba(148, 163, 184, 0.12); color: var(--text-muted); border: 1px solid var(--border-strong); }
   .toolbar-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; margin-bottom: 1rem; }
   .action-row { display: inline-flex; flex-wrap: wrap; gap: 0.4rem; }
@@ -528,6 +530,7 @@ var (
         <a href="#api-keys">API Keys</a>
         <a href="#policies">Policies</a>
         <a href="#budgets">Budgets</a>
+        <a href="#secrets">Secrets</a>
         <a href="#receipts">Receipts</a>
         <a href="#quickstart">Quickstart</a>
         <a href="#plans">Billing</a>
@@ -866,6 +869,87 @@ var (
   {{else}}
   <div class="empty-state"><p>Create an active API key above to configure per-key spend budgets.</p></div>
   {{end}}
+</section>
+
+<section id="secrets">
+  <h2>SecretGate (Per API Key)</h2>
+  <p class="muted">Deterministic secret scanning on <code>tools/call</code> arguments and responses. Modes: <code>off</code> (disabled), <code>warn</code> (warning header/field + <code>secret_warn</code> receipt), <code>block</code> (HTTP 403 / <code>-32006</code> + <code>secret_block</code> receipt), or <code>redact</code> (replaces spans with <code>[REDACTED:&lt;type&gt;]</code> + <code>secret_redact</code> receipt). Secret values are never stored or displayed.</p>
+  {{if .KeySecretPolicies}}
+  <div class="card table-card"><div class="table-wrap"><table id="secret-policies-table">
+    <thead>
+      <tr>
+        <th>Key</th>
+        <th>Mode</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+    {{range .KeySecretPolicies}}
+      <tr data-secret-policy-key-id="{{.KeyID}}">
+        <td>{{.KeyName}} <span class="muted">(<code>{{.KeyID}}</code>)</span></td>
+        <td><span class="{{.BadgeClass}}">{{.Mode}}</span></td>
+        <td><button type="button" class="btn-sm" onclick="selectSecretPolicyKey('{{.KeyID}}')">Edit</button></td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table></div></div>
+  <div class="card form-card">
+    <form id="secret-policy-form" class="form-row" onsubmit="saveKeySecretPolicy(event)">
+      <select name="key_id" id="secret-policy-key-select" aria-label="API key" onchange="syncSecretPolicyInputs()">
+        {{range .KeySecretPolicies}}
+        <option value="{{.KeyID}}" data-mode="{{.Mode}}">{{.KeyName}} ({{.KeyID}})</option>
+        {{end}}
+      </select>
+      <select name="mode" id="secret-policy-mode" aria-label="SecretGate mode">
+        <option value="off">off — disabled</option>
+        <option value="warn">warn — header + secret_warn receipt</option>
+        <option value="block">block — reject (403 / -32006)</option>
+        <option value="redact">redact — [REDACTED:&lt;type&gt;]</option>
+      </select>
+      <button type="submit" class="primary">Save secret policy</button>
+    </form>
+  </div>
+  {{else}}
+  <div class="empty-state"><p>Create an active API key above to configure per-key SecretGate policies.</p></div>
+  {{end}}
+  <div class="card" id="secret-events-card" style="margin-top: 1rem;">
+    <div class="card-head">
+      <h3>Recent Secret Events</h3>
+      {{if .SecretEvents}}<span class="status-badge {{if .ReceiptsChainValid}}status-active{{else}}health-down{{end}}">{{if .ReceiptsChainValid}}Chain verified{{else}}Chain invalid{{end}}</span>{{else}}<span class="muted">No events</span>{{end}}
+    </div>
+    {{if .SecretEvents}}
+    <div class="table-wrap"><table id="secret-events-table">
+      <thead>
+        <tr>
+          <th>Time (UTC)</th>
+          <th>Key</th>
+          <th>Server</th>
+          <th>Tool</th>
+          <th>Decision</th>
+          <th>Detectors</th>
+          <th>Locations</th>
+          <th>Hash</th>
+        </tr>
+      </thead>
+      <tbody>
+      {{range .SecretEvents}}
+        <tr>
+          <td>{{.TimestampText}}</td>
+          <td><code>{{.KeyID}}</code></td>
+          <td><code>{{.Server}}</code></td>
+          <td><code>{{.Tool}}</code></td>
+          <td><span class="{{.BadgeClass}}">{{.Decision}}</span></td>
+          <td><code>{{.DetectorsText}}</code></td>
+          <td><code>{{.LocationsText}}</code></td>
+          <td><code title="{{.Hash}}">{{.HashShort}}</code></td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table></div>
+    {{else}}
+    <p class="muted" style="margin: 0;">No secret events recorded yet. Enable <code>warn</code>, <code>block</code>, or <code>redact</code> on an API key to scan <code>tools/call</code> arguments and responses.</p>
+    {{end}}
+  </div>
 </section>
 
 <section id="receipts">
@@ -1282,6 +1366,32 @@ async function saveKeyBudget(e) {
   if (data) location.reload();
 }
 syncBudgetInputs();
+function syncSecretPolicyInputs() {
+  var sel = document.getElementById('secret-policy-key-select');
+  if (!sel || sel.selectedIndex < 0) return;
+  var opt = sel.options[sel.selectedIndex];
+  var modeEl = document.getElementById('secret-policy-mode');
+  if (modeEl) modeEl.value = opt.getAttribute('data-mode') || 'off';
+}
+function selectSecretPolicyKey(id) {
+  var sel = document.getElementById('secret-policy-key-select');
+  if (!sel) return;
+  sel.value = id;
+  syncSecretPolicyInputs();
+  var modeEl = document.getElementById('secret-policy-mode');
+  if (modeEl) modeEl.focus();
+}
+async function saveKeySecretPolicy(e) {
+  e.preventDefault();
+  var fd = new FormData(e.target);
+  var keyID = fd.get('key_id');
+  if (!keyID) return;
+  var data = await apiCall('PUT', '/api/v1/keys/' + encodeURIComponent(keyID) + '/secret-policy', {
+    mode: fd.get('mode')
+  });
+  if (data) location.reload();
+}
+syncSecretPolicyInputs();
 async function ackAlert(id) {
   var data = await apiCall('POST', '/api/v1/alerts/' + encodeURIComponent(id) + '/ack', {});
   if (data) location.reload();
@@ -1907,6 +2017,43 @@ type keyPolicyRowView struct {
 	ConfirmCSV string
 }
 
+type keySecretPolicyRowView struct {
+	KeyID      string
+	KeyName    string
+	Mode       string
+	BadgeClass string
+}
+
+func secretModeBadgeClass(mode cloud.SecretMode) string {
+	switch mode {
+	case cloud.SecretModeWarn:
+		return "health-badge health-degraded"
+	case cloud.SecretModeBlock:
+		return "health-badge health-down"
+	case cloud.SecretModeRedact:
+		return "status-badge status-redact"
+	default:
+		return "status-badge status-revoked"
+	}
+}
+
+func buildKeySecretPolicyRows(keys []*cloud.APIKey) []keySecretPolicyRowView {
+	var rows []keySecretPolicyRowView
+	for _, k := range keys {
+		if k.Revoked() {
+			continue
+		}
+		mode := k.SecretPolicy.EffectiveMode()
+		rows = append(rows, keySecretPolicyRowView{
+			KeyID:      k.ID,
+			KeyName:    k.Name,
+			Mode:       string(mode),
+			BadgeClass: secretModeBadgeClass(mode),
+		})
+	}
+	return rows
+}
+
 type keyBudgetView struct {
 	KeyID                   string
 	KeyName                 string
@@ -2095,16 +2242,77 @@ func buildKeyPolicyRows(keys []*cloud.APIKey) []keyPolicyRowView {
 	return rows
 }
 
+type secretEventRowView struct {
+	TimestampText string
+	KeyID         string
+	Server        string
+	Tool          string
+	Decision      string
+	BadgeClass    string
+	DetectorsText string
+	LocationsText string
+	Hash          string
+	HashShort     string
+}
+
+func receiptDecisionBadgeClass(d cloud.PolicyDecision) string {
+	switch d {
+	case cloud.DecisionDeny, cloud.DecisionBudgetDeny, cloud.DecisionSecretBlock:
+		return "health-badge health-down"
+	case cloud.DecisionConfirm, cloud.DecisionBudgetWarn, cloud.DecisionSecretWarn:
+		return "health-badge health-degraded"
+	case cloud.DecisionSecretRedact:
+		return "status-badge status-redact"
+	default:
+		return "status-badge status-active"
+	}
+}
+
+func buildSecretEventRows(receipts []*cloud.Receipt, limit int) []secretEventRowView {
+	var rows []secretEventRowView
+	for _, r := range receipts {
+		if !cloud.IsSecretDecision(r.Decision) {
+			continue
+		}
+		findings := cloud.ParseSecretRule(r.Rule)
+		detectors := cloud.FormatSecretDetectorList(findings)
+		locs := make([]string, 0, len(findings))
+		for _, f := range findings {
+			locs = append(locs, fmt.Sprintf("%s (#%s)", f.Path, f.Fingerprint))
+		}
+		locations := strings.Join(locs, ", ")
+		if detectors == "" {
+			detectors = r.Rule
+		}
+		if locations == "" {
+			locations = "—"
+		}
+		short := r.Hash
+		if len(short) > 12 {
+			short = short[:12]
+		}
+		rows = append(rows, secretEventRowView{
+			TimestampText: r.Timestamp.UTC().Format("2006-01-02 15:04:05"),
+			KeyID:         r.KeyID,
+			Server:        r.Server,
+			Tool:          r.Tool,
+			Decision:      string(r.Decision),
+			BadgeClass:    receiptDecisionBadgeClass(r.Decision),
+			DetectorsText: detectors,
+			LocationsText: locations,
+			Hash:          r.Hash,
+			HashShort:     short,
+		})
+		if limit > 0 && len(rows) >= limit {
+			break
+		}
+	}
+	return rows
+}
+
 func buildReceiptRows(receipts []*cloud.Receipt) []receiptRowView {
 	rows := make([]receiptRowView, 0, len(receipts))
 	for _, r := range receipts {
-		badge := "status-badge status-active"
-		switch r.Decision {
-		case cloud.DecisionDeny, cloud.DecisionBudgetDeny:
-			badge = "health-badge health-down"
-		case cloud.DecisionConfirm, cloud.DecisionBudgetWarn:
-			badge = "health-badge health-degraded"
-		}
 		short := r.Hash
 		if len(short) > 12 {
 			short = short[:12]
@@ -2115,7 +2323,7 @@ func buildReceiptRows(receipts []*cloud.Receipt) []receiptRowView {
 			Server:        r.Server,
 			Tool:          r.Tool,
 			Decision:      string(r.Decision),
-			BadgeClass:    badge,
+			BadgeClass:    receiptDecisionBadgeClass(r.Decision),
 			Rule:          r.Rule,
 			Hash:          r.Hash,
 			HashShort:     short,
@@ -2529,18 +2737,19 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to load dashboard", http.StatusInternalServerError)
 		return
 	}
-	recentReceipts, err := s.store.ReceiptsForUser(ctx, user.ID, "", 25)
+	allReceipts, err := s.store.ReceiptsForUser(ctx, user.ID, "", 0)
 	if err != nil {
 		s.logger.Error("dashboard load receipts failed", "user_id", user.ID, "error", err)
 		http.Error(w, "failed to load dashboard", http.StatusInternalServerError)
 		return
 	}
-	receiptsChainValid, err := s.verifyUserReceiptChain(ctx, user.ID)
-	if err != nil {
-		s.logger.Error("dashboard verify receipt chain failed", "user_id", user.ID, "error", err)
-		http.Error(w, "failed to load dashboard", http.StatusInternalServerError)
-		return
+	recentReceipts := allReceipts
+	if len(recentReceipts) > 25 {
+		recentReceipts = recentReceipts[:25]
 	}
+	chronologicalReceipts := append([]*cloud.Receipt(nil), allReceipts...)
+	slices.Reverse(chronologicalReceipts)
+	receiptsChainValid := cloud.VerifyReceiptChain(chronologicalReceipts) == nil
 	budgetSpendByKey, err := s.store.BudgetSpendForUser(ctx, user.ID, nowUTC)
 	if err != nil {
 		s.logger.Error("dashboard load budget spend failed", "user_id", user.ID, "error", err)
@@ -2582,6 +2791,8 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		"KeyPolicies":           buildKeyPolicyRows(keys),
 		"KeyBudgets":            keyBudgets,
 		"ConfiguredBudgets":     configuredBudgets,
+		"KeySecretPolicies":     buildKeySecretPolicyRows(keys),
+		"SecretEvents":          buildSecretEventRows(allReceipts, 25),
 		"Receipts":              buildReceiptRows(recentReceipts),
 		"ReceiptsChainValid":    receiptsChainValid,
 		"UnattributedCalls":     usageServers.Unattributed.Calls,

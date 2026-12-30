@@ -72,7 +72,13 @@ func NewTestGateway(t *testing.T, cfg *config.Config, factory func(config.Backen
 // store and closes it; the gateway never closes it.
 func NewTestCloudGateway(t *testing.T, cfg *config.Config, store cloud.Store, opts CloudOptions, factory func(config.Backend) (backend.Backend, error)) *Gateway {
 	t.Helper()
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	return NewTestCloudGatewayWithLogger(t, cfg, slog.New(slog.NewJSONHandler(io.Discard, nil)), store, opts, factory)
+}
+
+// NewTestCloudGatewayWithLogger is NewTestCloudGateway with a caller-supplied
+// logger so tests can assert on structured log output (e.g. zero secret leaks).
+func NewTestCloudGatewayWithLogger(t *testing.T, cfg *config.Config, logger *slog.Logger, store cloud.Store, opts CloudOptions, factory func(config.Backend) (backend.Backend, error)) *Gateway {
+	t.Helper()
 	g, err := newCloudWithBackendFactory(cfg, logger, "", store, opts, factory)
 	if err != nil {
 		t.Fatalf("newCloudWithBackendFactory: %v", err)

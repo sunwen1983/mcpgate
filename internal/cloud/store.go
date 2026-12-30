@@ -64,19 +64,20 @@ type User struct {
 // APIKey is one user API key. Only KeyHash is ever persisted; the
 // plaintext is returned once by CreateAPIKey and never stored.
 type APIKey struct {
-	ID         string
-	UserID     string
-	Name       string
-	KeyHash    string
-	KeyPrefix  string
-	Scopes     string
-	RateRPS    float64
-	RateBurst  int
-	Policy     ToolPolicy
-	Budget     KeyBudget
-	CreatedAt  time.Time
-	LastUsedAt *time.Time
-	RevokedAt  *time.Time
+	ID           string
+	UserID       string
+	Name         string
+	KeyHash      string
+	KeyPrefix    string
+	Scopes       string
+	RateRPS      float64
+	RateBurst    int
+	Policy       ToolPolicy
+	Budget       KeyBudget
+	SecretPolicy SecretPolicy
+	CreatedAt    time.Time
+	LastUsedAt   *time.Time
+	RevokedAt    *time.Time
 }
 
 // Revoked reports whether the key has been revoked.
@@ -278,6 +279,11 @@ type Store interface {
 	// exist or belongs to another user, or ErrInvalidBudget if any cap or
 	// tool cost entry is invalid.
 	UpdateAPIKeyBudget(ctx context.Context, userID, keyID string, budget KeyBudget) (*APIKey, error)
+	// UpdateAPIKeySecretPolicy validates and persists the per-key SecretGate
+	// policy for keyID owned by userID. Returns ErrNotFound if keyID does not
+	// exist or belongs to another user, or ErrInvalidSecretPolicy if the mode
+	// is unsupported.
+	UpdateAPIKeySecretPolicy(ctx context.Context, userID, keyID string, policy SecretPolicy) (*APIKey, error)
 	// RecordKeyBudgetSpend atomically increments the UTC-day request and
 	// estimated-cost (microdollar) counters for keyID in key_budget_usage_daily.
 	RecordKeyBudgetSpend(ctx context.Context, keyID, userID string, at time.Time, requests, costMicros int64) error

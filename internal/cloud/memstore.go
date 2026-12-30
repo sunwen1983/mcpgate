@@ -1333,6 +1333,21 @@ func (m *MemStore) UpdateAPIKeyBudget(ctx context.Context, userID, keyID string,
 	return cloneAPIKey(k), nil
 }
 
+func (m *MemStore) UpdateAPIKeySecretPolicy(ctx context.Context, userID, keyID string, policy SecretPolicy) (*APIKey, error) {
+	norm := policy.Normalize()
+	if err := norm.Validate(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k, ok := m.keys[keyID]
+	if !ok || k.UserID != userID {
+		return nil, ErrNotFound
+	}
+	k.SecretPolicy = norm
+	return cloneAPIKey(k), nil
+}
+
 func (m *MemStore) RecordKeyBudgetSpend(ctx context.Context, keyID, userID string, at time.Time, requests, costMicros int64) error {
 	if keyID == "" || userID == "" {
 		return nil

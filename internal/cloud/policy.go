@@ -27,11 +27,14 @@ const GenesisPrevHash = "0000000000000000000000000000000000000000000000000000000
 type PolicyDecision string
 
 const (
-	DecisionAllow      PolicyDecision = "allow"
-	DecisionDeny       PolicyDecision = "deny"
-	DecisionConfirm    PolicyDecision = "confirm"
-	DecisionBudgetWarn PolicyDecision = "budget_warn"
-	DecisionBudgetDeny PolicyDecision = "budget_deny"
+	DecisionAllow        PolicyDecision = "allow"
+	DecisionDeny         PolicyDecision = "deny"
+	DecisionConfirm      PolicyDecision = "confirm"
+	DecisionBudgetWarn   PolicyDecision = "budget_warn"
+	DecisionBudgetDeny   PolicyDecision = "budget_deny"
+	DecisionSecretWarn   PolicyDecision = "secret_warn"
+	DecisionSecretBlock  PolicyDecision = "secret_block"
+	DecisionSecretRedact PolicyDecision = "secret_redact"
 )
 
 // ToolPolicy configures per-API-key tool access rules using glob patterns.
