@@ -66,3 +66,38 @@ func TestEveryCloudEnvVarIsDocumented(t *testing.T) {
 		}
 	}
 }
+
+// Gatekeeper (per-key tool policy + receipts) and CostGate (per-key
+// budgets) shipped Dec 28-29, 2026 with README coverage but no entry in
+// docs/cloud.md, the cloud control-plane reference. Every policy,
+// budget, and receipts route registered in server.go must be documented
+// there so the reference cannot drift behind the API again.
+func TestGatekeeperCostGateEndpointsDocumented(t *testing.T) {
+	src, err := os.ReadFile("server.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	routeRe := regexp.MustCompile(`"(?:GET|PUT) (/api/v1/(?:keys/\{id\}/(?:policy|budget)|budgets|receipts))"`)
+	routes := map[string]bool{}
+	for _, m := range routeRe.FindAllStringSubmatch(string(src), -1) {
+		routes[m[1]] = true
+	}
+	if len(routes) == 0 {
+		t.Fatal("no policy/budget/receipts routes found in server.go; test is broken")
+	}
+
+	doc, err := os.ReadFile("../../docs/cloud.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(routes))
+	for r := range routes {
+		names = append(names, r)
+	}
+	sort.Strings(names)
+	for _, r := range names {
+		if !strings.Contains(string(doc), r) {
+			t.Errorf("route %s is not documented in docs/cloud.md", r)
+		}
+	}
+}

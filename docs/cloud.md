@@ -8,6 +8,8 @@
 - **Operator dashboard (`/operator`) and operator JSON API (`/api/v1/operator/*`)**: Read-only views of tenant counts, quota exhaustion, aggregate backend health (upstream host only), gateway error rates, key abuse signals, alert history, and retention runs. `/operator` requires an allowlisted GitHub session (`MGK_OPERATOR_GITHUB_IDS`; all other requests receive 404), while `/api/v1/operator/*` accepts either `MGK_OPERATOR_KEY` (`X-API-Key` or `Authorization: Bearer`) or an allowlisted GitHub session.
 - **Alerting and webhook channels**: A 60-second background evaluator in `cmd/cloud` evaluates fixed M1 rules (quota 80%/100%, backend down/degraded, server and gateway 5xx rates, key rate-limit/wrong-tenant abuse, gateway unreachability, stale usage flushes, and failing channels) with state persisted in SQLite so restarts do not duplicate notifications. Alerts always appear in the dashboard, and tenants can configure one HTTPS webhook channel (`json`, `slack`, or `discord`) signed with HMAC-SHA256 (`X-Mcpgate-Signature`), with SSRF protection, 4-attempt backoff retry, and per-tenant daily delivery caps.
 
+- **Gatekeeper and CostGate (per-API-key policy, budgets, receipts)**: Optional per-key tool allow/deny/confirm rules and daily/monthly request + estimated-cost budgets, enforced deterministically on the `tools/call` path with zero behavior change when nothing is configured on a key. Every policy and budget decision is appended to a SHA-256 hash-chained receipt log. See [Gatekeeper and CostGate](#gatekeeper-and-costgate-per-api-key-policy-budgets-receipts) below.
+
 For the complete design, schemas, rule thresholds, and security model, see [dashboards-alerting-spec.md](dashboards-alerting-spec.md).
 
 ## Quickstart: calling a registered server
@@ -80,6 +82,80 @@ Usage is buffered in memory and flushed to the store every ~10
 seconds (or every 1,000 calls), so the dashboard can lag live
 traffic by a few seconds. The quota window resets at 00:00 UTC on
 the first day of each calendar month.
+
+## Gatekeeper and CostGate: per-API-key policy, budgets, receipts
+
+Both features are opt-in per API key and enforced on the same
+`tools/call` seam in the gateway. A key with no policy and no budget
+configured behaves exactly as before. Configure them in `/dashboard`
+or through the session-authenticated JSON API below.
+
+### Tool policy (Gatekeeper)
+
+`GET /api/v1/keys/{id}/policy` and `PUT /api/v1/keys/{id}/policy`
+read and replace a key's tool policy: three lists of glob patterns
+matched against tool names.
+
+```json
+{
+  "allowed_tools": ["search_*", "read_*"],
+  "denied_tools": ["delete_*"],
+  "confirm_required_tools": ["send_*"]
+}
+```
+
+Evaluation precedence is deterministic:
+
+1. `denied_tools` always wins, even over an explicit confirmation.
+   A denied call fails with JSON-RPC error `-32003`.
+2. If `allowed_tools` is non-empty, the tool must match at least one
+   pattern; otherwise the call is denied (`-32003`).
+3. If `confirm_required_tools` matches, the call fails with
+   JSON-RPC error `-32004` unless the client retries with the
+   `X-Mcpgate-Confirm: true` header.
+4. Otherwise the call is allowed. An empty policy allows all tools.
+
+### Spend budgets (CostGate)
+
+`GET /api/v1/keys/{id}/budget` and `PUT /api/v1/keys/{id}/budget`
+read and replace a key's budget; `GET /api/v1/budgets` lists every
+key's budget with current spend and a burn-rate projection
+(`percent_used`, `burn_rate_per_hour`, `projected_exhaustion_at`,
+`exhausts_before_reset`).
+
+```json
+{
+  "daily_request_cap": 1000,
+  "monthly_request_cap": 20000,
+  "daily_cost_cap_usd": 5.00,
+  "monthly_cost_cap_usd": 100.00,
+  "default_tool_cost_usd": 0.001,
+  "tool_costs": {"expensive_*": 0.05}
+}
+```
+
+- A cap of `0` disables that cap; when all four caps are `0`, no
+  budget enforcement runs for the key.
+- Cost caps use configurable per-tool cost **estimates**, not
+  provider billing invoices: `tool_costs` glob overrides first, then
+  `default_tool_cost_usd`, then the built-in fallback of $0.001 per
+  `tools/call`.
+- At 80% of any cap, served responses carry
+  `X-Mcpgate-Budget-Status: warning` and an
+  `X-Mcpgate-Budget-Warning` header, and a `budget_warn` receipt is
+  appended.
+- At 100% of any cap, further calls are refused with JSON-RPC error
+  `-32005` and `X-Mcpgate-Budget-Status: exceeded`. Budget denial
+  wins even over an explicit policy allow.
+
+### Decision receipts
+
+Every Gatekeeper and CostGate decision (`allow`, `deny`, `confirm`,
+`budget_warn`, `budget_deny`) is appended to a per-user SHA-256
+hash-chained receipt log, so later tampering with a stored receipt
+breaks chain verification. `GET /api/v1/receipts` returns the most
+recent receipts; pass `key_id` to filter to one key and `limit`
+(1–500) to bound the page size.
 
 ## Running `cmd/cloud`
 
