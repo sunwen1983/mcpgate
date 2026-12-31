@@ -83,12 +83,12 @@ seconds (or every 1,000 calls), so the dashboard can lag live
 traffic by a few seconds. The quota window resets at 00:00 UTC on
 the first day of each calendar month.
 
-## Gatekeeper and CostGate: per-API-key policy, budgets, receipts
+## Gatekeeper, CostGate, and SecretGate: per-API-key policy, budgets, secret scanning, receipts
 
-Both features are opt-in per API key and enforced on the same
-`tools/call` seam in the gateway. A key with no policy and no budget
-configured behaves exactly as before. Configure them in `/dashboard`
-or through the session-authenticated JSON API below.
+All three features are opt-in per API key and enforced on the same
+`tools/call` seam in the gateway. A key with no policy, no budget,
+and SecretGate mode `off` behaves exactly as before. Configure them
+in `/dashboard` or through the session-authenticated JSON API below.
 
 ### Tool policy (Gatekeeper)
 
@@ -148,10 +148,52 @@ key's budget with current spend and a burn-rate projection
   `-32005` and `X-Mcpgate-Budget-Status: exceeded`. Budget denial
   wins even over an explicit policy allow.
 
+### Secret scanning (SecretGate)
+
+`GET /api/v1/keys/{id}/secret-policy` and
+`PUT /api/v1/keys/{id}/secret-policy` read and replace a key's
+SecretGate mode; `GET /api/v1/secret-events` lists recent secret
+decisions (optional `key_id` and `limit` query params; returns
+`events` and `chain_valid`).
+
+```json
+{ "mode": "block" }
+```
+
+- Modes: `off` (default, scanning disabled), `warn`, `block`, and
+  `redact`. Both `tools/call` arguments (before forwarding to the
+  backend) and responses (single JSON and SSE streams, before
+  returning to the client) are walked deterministically across
+  nested objects and arrays. Built-in detectors cover
+  `aws_access_key`, `github_token`, `stripe_key`,
+  `openai_anthropic_key`, `private_key`, `jwt`, and
+  `high_entropy_assignment` — no model in the scan or enforcement
+  path.
+- `warn` allows the call, attaches `X-Mcpgate-Secret-Status: warning`
+  and `X-Mcpgate-Secret-Warning` (on single HTTP responses) plus
+  `_mcpgate_secret_warning` in the response result, and appends a
+  `secret_warn` receipt.
+- `block` rejects with HTTP `403`, JSON-RPC error `-32006`, and
+  `X-Mcpgate-Secret-Status: blocked`, and appends a `secret_block`
+  receipt. Argument blocks reject before upstream forwarding
+  (winning even over an explicit policy allow); response blocks
+  reject before the payload leaves the gateway (on SSE streams, a
+  `-32006` error event on the stream instead of HTTP `403`).
+- `redact` replaces each matched secret span in place with
+  `[REDACTED:<type>]`, attaches `X-Mcpgate-Secret-Status: redacted`
+  (on single HTTP responses), and appends a `secret_redact`
+  receipt.
+- Receipts never contain the secret: they record only the detector
+  type, JSON path, and a truncated 8-hex-character non-reversible
+  SHA-256 fingerprint (`secret:<type>@<path>#<fp8>`). Raw secret
+  values never appear in receipts, logs, error messages, warning
+  headers, or the dashboard.
+
 ### Decision receipts
 
-Every Gatekeeper and CostGate decision (`allow`, `deny`, `confirm`,
-`budget_warn`, `budget_deny`) is appended to a per-user SHA-256
+Every Gatekeeper, CostGate, and SecretGate decision (`allow`,
+`deny`, `confirm`, `budget_warn`, `budget_deny`, `secret_warn`,
+`secret_block`, `secret_redact`) is appended to a per-user SHA-256
 hash-chained receipt log, so later tampering with a stored receipt
 breaks chain verification. `GET /api/v1/receipts` returns the most
 recent receipts; pass `key_id` to filter to one key and `limit`

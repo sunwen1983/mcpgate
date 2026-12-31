@@ -232,7 +232,12 @@ func TestCloudQuotaMonthRollover(t *testing.T) {
 		t.Fatalf("poke = %d, want 200", status)
 	}
 	srvID := usageServerID(t, f.store, userID, "srv")
-	lastMonth := time.Now().AddDate(0, -1, 0)
+	// First day of the previous UTC month (usage buckets are UTC
+	// months). AddDate(0, -1, 0) is wrong on the 29th-31st: Go
+	// normalizes e.g. Dec 31 minus one month (Nov 31) to Dec 1,
+	// landing the fixture in the current month.
+	now := time.Now().UTC()
+	lastMonth := time.Date(now.Year(), now.Month()-1, 1, 0, 0, 0, 0, time.UTC)
 	if err := f.store.RecordUsage(context.Background(), userID, srvID, lastMonth, 10000, 0, 0, 0); err != nil {
 		t.Fatalf("RecordUsage: %v", err)
 	}

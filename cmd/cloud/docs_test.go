@@ -67,17 +67,19 @@ func TestEveryCloudEnvVarIsDocumented(t *testing.T) {
 	}
 }
 
-// Gatekeeper (per-key tool policy + receipts) and CostGate (per-key
-// budgets) shipped Dec 28-29, 2026 with README coverage but no entry in
-// docs/cloud.md, the cloud control-plane reference. Every policy,
-// budget, and receipts route registered in server.go must be documented
-// there so the reference cannot drift behind the API again.
-func TestGatekeeperCostGateEndpointsDocumented(t *testing.T) {
+// Gatekeeper (per-key tool policy + receipts), CostGate (per-key
+// budgets), and SecretGate (per-key secret scanning) shipped
+// Dec 28-30, 2026 with README coverage but no entry in docs/cloud.md,
+// the cloud control-plane reference. Every policy, budget,
+// secret-policy, secret-events, and receipts route registered in
+// server.go must be documented there so the reference cannot drift
+// behind the API again.
+func TestGatekeeperCostGateSecretGateEndpointsDocumented(t *testing.T) {
 	src, err := os.ReadFile("server.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	routeRe := regexp.MustCompile(`"(?:GET|PUT) (/api/v1/(?:keys/\{id\}/(?:policy|budget)|budgets|receipts))"`)
+	routeRe := regexp.MustCompile(`"(?:GET|PUT) (/api/v1/(?:keys/\{id\}/(?:policy|budget|secret-policy)|budgets|secret-events|receipts))"`)
 	routes := map[string]bool{}
 	for _, m := range routeRe.FindAllStringSubmatch(string(src), -1) {
 		routes[m[1]] = true
