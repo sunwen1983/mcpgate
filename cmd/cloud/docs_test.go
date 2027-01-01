@@ -103,3 +103,92 @@ func TestGatekeeperCostGateSecretGateEndpointsDocumented(t *testing.T) {
 		}
 	}
 }
+
+// Hosted mcpgate Cloud deployed the dashboard quickstart, plan table,
+// and live-mode Stripe billing on Dec 28, 2026 (plus Gatekeeper/CostGate
+// Dec 29 and SecretGate Dec 31). Guard README.md and docs/cloud.md so
+// they cannot silently drift back to claiming the hosted deployment is
+// pre-deploy or has Stripe billing disabled.
+func TestHostedCloudStatusDocsAreCurrent(t *testing.T) {
+	normalize := func(s string) string {
+		return strings.ToLower(strings.Join(strings.Fields(s), " "))
+	}
+
+	readmeBytes, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readme := normalize(string(readmeBytes))
+
+	cloudBytes, err := os.ReadFile("../../docs/cloud.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloudRaw := string(cloudBytes)
+	cloud := normalize(cloudRaw)
+
+	_, deployStatusRaw, ok := strings.Cut(cloudRaw, "## Deploy status")
+	if !ok {
+		t.Fatal("docs/cloud.md is missing '## Deploy status' section")
+	}
+	deployStatus := normalize(deployStatusRaw)
+
+	checks := []struct {
+		target   string
+		content  string
+		absent   []string
+		required []string
+	}{
+		{
+			target:  "README.md",
+			content: readme,
+			absent: []string{
+				"goes live once billing is configured on the hosted deployment",
+				"billing stays disabled",
+				"not yet deployed",
+			},
+			required: []string{
+				"stripe checkout",
+				"live mode",
+			},
+		},
+		{
+			target:  "docs/cloud.md",
+			content: cloud,
+			absent: []string{
+				"against the free-tier quota",
+			},
+		},
+		{
+			target:  "docs/cloud.md Deploy status",
+			content: deployStatus,
+			absent: []string{
+				"merged to `main` but not yet deployed",
+				"not yet deployed to the hosted",
+				"stripe test-mode billing",
+				"billing stays disabled",
+				"billing not yet enabled",
+			},
+			required: []string{
+				"live mode",
+				"stripe checkout",
+				"gatekeeper",
+				"costgate",
+				"secretgate",
+			},
+		},
+	}
+
+	for _, c := range checks {
+		for _, stale := range c.absent {
+			if strings.Contains(c.content, stale) {
+				t.Errorf("%s contains stale hosted-status claim %q", c.target, stale)
+			}
+		}
+		for _, marker := range c.required {
+			if !strings.Contains(c.content, marker) {
+				t.Errorf("%s is missing live hosted-status marker %q", c.target, marker)
+			}
+		}
+	}
+}

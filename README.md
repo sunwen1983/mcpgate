@@ -61,16 +61,18 @@ errors or is answered from cache, while a call refused before serving —
 bad key, rate limit, open circuit breaker — doesn't), up to 5 servers
 and 3 API keys per user, 10 requests/second per key. A Pro plan
 ($19/month or $190/year: 250,000 calls/month, 20 servers, 10 API keys,
-50 requests/second per key) is implemented with Stripe checkout and
-shown on the dashboard; paid checkout goes live once billing is
-configured on the hosted deployment. The exact counting rules are in
-[docs/cloud.md](docs/cloud.md#usage-metering-what-counts-against-the-quota).
+50 requests/second per key) is live on the hosted deployment via Stripe
+Checkout in live mode (Upgrade on `/dashboard` opens Stripe Checkout);
+Team remains listed as coming soon and is not self-serve purchasable.
+Self-hosted deployments still require configuring their own `STRIPE_*`
+environment variables before billing works. The exact counting rules are
+in [docs/cloud.md](docs/cloud.md#usage-metering-what-counts-against-the-quota).
 
-Honest status: Cloud is an early M1 running on a single small machine
-with SQLite storage on a persistent volume. Use it to
-try the gateway against your real servers; for production traffic you
-can't afford to lose, self-host (below) — that's still the production
-path. Details in [docs/cloud.md](docs/cloud.md).
+Honest status: Cloud is an early M1 running on Fly.io with SQLite
+storage on a persistent volume. Use it to try the gateway against your
+real servers; for production traffic you can't afford to lose, self-host
+(below) — that's still the production path. Details in
+[docs/cloud.md](docs/cloud.md).
 
 ### Per-API-key tool policy and evidence receipts
 

@@ -4,11 +4,11 @@
 
 ## Features covered
 
-- **Tenant dashboard (`/dashboard` and `/api/v1/*`)**: Server-rendered HTML and session-authenticated JSON endpoints showing monthly usage against the free-tier quota and UTC reset date, per-server and per-key usage, passive breaker-based server health, server/key CRUD, and firing alerts.
+- **Tenant dashboard (`/dashboard` and `/api/v1/*`)**: Server-rendered HTML and session-authenticated JSON endpoints showing monthly usage against the tenant's plan quota (Free, Pro, or Team) and UTC reset date, plan and Stripe billing controls, per-server and per-key usage, passive breaker-based server health, server/key CRUD, and firing alerts.
 - **Operator dashboard (`/operator`) and operator JSON API (`/api/v1/operator/*`)**: Read-only views of tenant counts, quota exhaustion, aggregate backend health (upstream host only), gateway error rates, key abuse signals, alert history, and retention runs. `/operator` requires an allowlisted GitHub session (`MGK_OPERATOR_GITHUB_IDS`; all other requests receive 404), while `/api/v1/operator/*` accepts either `MGK_OPERATOR_KEY` (`X-API-Key` or `Authorization: Bearer`) or an allowlisted GitHub session.
 - **Alerting and webhook channels**: A 60-second background evaluator in `cmd/cloud` evaluates fixed M1 rules (quota 80%/100%, backend down/degraded, server and gateway 5xx rates, key rate-limit/wrong-tenant abuse, gateway unreachability, stale usage flushes, and failing channels) with state persisted in SQLite so restarts do not duplicate notifications. Alerts always appear in the dashboard, and tenants can configure one HTTPS webhook channel (`json`, `slack`, or `discord`) signed with HMAC-SHA256 (`X-Mcpgate-Signature`), with SSRF protection, 4-attempt backoff retry, and per-tenant daily delivery caps.
 
-- **Gatekeeper and CostGate (per-API-key policy, budgets, receipts)**: Optional per-key tool allow/deny/confirm rules and daily/monthly request + estimated-cost budgets, enforced deterministically on the `tools/call` path with zero behavior change when nothing is configured on a key. Every policy and budget decision is appended to a SHA-256 hash-chained receipt log. See [Gatekeeper and CostGate](#gatekeeper-and-costgate-per-api-key-policy-budgets-receipts) below.
+- **Gatekeeper, CostGate, and SecretGate (per-API-key policy, budgets, secret scanning, receipts)**: Optional per-key tool allow/deny/confirm rules, daily/monthly request + estimated-cost budgets, and argument/response secret scanning (`off` / `warn` / `block` / `redact`), enforced deterministically on the `tools/call` path with zero behavior change when nothing is configured on a key. Every policy, budget, and secret-scanning decision is appended to a SHA-256 hash-chained receipt log. See [Gatekeeper, CostGate, and SecretGate](#gatekeeper-costgate-and-secretgate-per-api-key-policy-budgets-secret-scanning-receipts) below.
 
 For the complete design, schemas, rule thresholds, and security model, see [dashboards-alerting-spec.md](dashboards-alerting-spec.md).
 
@@ -47,7 +47,7 @@ mcpgate Cloud enforces hard plan limits with no overage billing: hitting a plan'
 | Usage history | Current month | 90 days | 1 year |
 
 - **Free** is the default for all new and existing accounts.
-- **Pro** is available via Stripe Checkout (monthly or yearly subscription) once Stripe environment variables are configured.
+- **Pro** is live on the hosted deployment via Stripe Checkout in live mode (monthly or yearly subscription); self-hosted deployments require configuring their own `STRIPE_*` environment variables before billing works.
 - **Team** is listed for reference only and is **not yet available for self-serve purchase** (contact / waitlist only; no checkout flow).
 - **Usage retention note**: SQLite pruning currently uses a global 90-day window (`UsageRetentionDays = 90`); per-plan retention (1-year retention for Team) will be added when Team launches.
 
@@ -425,34 +425,46 @@ is tenants hitting their monthly cap, not an outage.
 
 ## Deploy status
 
-mcpgate Cloud runs on fly.io as one Machine (app `mcpgate-cloud`,
+mcpgate Cloud runs on fly.io (app `mcpgate-cloud`,
 `https://mcpgate-cloud.fly.dev`, region `sjc`, shared-cpu-1x 256MB).
 SQLite lives on the Fly volume `mcpgate_data` mounted at `/data`
 (`MGK_DB_PATH=/data/tenants.db`, see `fly.toml`), so accounts, servers,
 API keys, and usage survive redeploys — verified by deploying twice and
 confirming the data was intact. The image is built from
-`Dockerfile.cloud` and the Machine runs `deploy/entrypoint.sh`:
-loopback-only echo backend on `127.0.0.1:9000`, cloud-mode gateway on
-`:8080`, control plane on `:8081` (which proxies `/mcp/*` to the
-gateway, so tenant URLs need no port).
+`Dockerfile.cloud` and runs `deploy/entrypoint.sh`: loopback-only echo
+backend on `127.0.0.1:9000`, cloud-mode gateway on `:8080`, control
+plane on `:8081` (which proxies `/mcp/*` to the gateway, so tenant URLs
+need no port). Hosted Cloud is an early M1 deployment; for production
+traffic you cannot afford to lose, self-host mcpgate.
 
-GitHub OAuth sign-in is live: sign in at `/login`, and the dashboard
-shows usage/quota, servers, API keys, and alerts. Metering is verified
-end to end (a served `tools/call` increments usage and quota;
-`tools/list` does not count).
+Live hosted features:
 
-Secrets set (names only, never values): `MGK_ENC_KEY`,
-`MGK_OPERATOR_KEY`, `MGK_OPERATOR_GITHUB_IDS` (operator allowlist),
+- **GitHub OAuth, dashboard, and metering**: Sign in at `/login`; the
+  dashboard shows plan usage/quota, servers, API keys, and alerts.
+  Metering is verified end to end (a served `tools/call` increments
+  usage and quota; `tools/list` does not count).
+- **Dashboard quickstart, plan table, and Stripe billing** (deployed
+  Dec 28, 2026): Stripe is in **live mode** on the hosted deployment,
+  and Upgrade has been verified to open Stripe Checkout; the webhook
+  signing secret was rotated Dec 29, 2026. Team remains listed as coming
+  soon and is not self-serve purchasable. Self-hosted deployments still
+  need their own `STRIPE_*` environment variables before billing works
+  (see the billing setup section above).
+- **Gatekeeper and CostGate** (deployed Dec 29, 2026): Per-API-key tool
+  policy, spend budgets, and hash-chained receipts are live.
+- **SecretGate** (deployed Dec 31, 2026): Per-API-key secret scanning
+  and redaction are live; the `/api/v1/keys/{id}/secret-policy` and
+  `/api/v1/secret-events` endpoints were verified live (HTTP 401
+  unauthenticated).
+
+Secrets configured for live operation (names only, never values):
+`MGK_ENC_KEY`, `MGK_GITHUB_CLIENT_ID`, `MGK_GITHUB_CLIENT_SECRET`,
 `MGK_OAUTH_CALLBACK_URL=https://mcpgate-cloud.fly.dev/auth/github/callback`,
+`MGK_OPERATOR_KEY`, `MGK_OPERATOR_GITHUB_IDS` (operator allowlist),
 `MGK_TENANT_RELOAD_SECRET` (shared by gateway + control plane for the
-`POST /admin/tenants/reload` poke, header `X-Tenant-Reload-Secret`).
-
-Merged to `main` but not yet deployed to the hosted Machine: the
-dashboard quickstart and the plan table with Stripe test-mode billing
-(Free / Pro / Team above). Billing stays disabled — plans display with
-"Billing not yet enabled" and no checkout — until the `STRIPE_*`
-environment variables are set on the deployment; see the billing
-section above for the go-live steps.
+`POST /admin/tenants/reload` poke, header `X-Tenant-Reload-Secret`),
+`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`,
+`STRIPE_PRICE_PRO_MONTHLY`, `STRIPE_PRICE_PRO_YEARLY`.
 
 Manual acceptance checks from
 [dashboards-alerting-spec.md](dashboards-alerting-spec.md) (§7 Slice
